@@ -8,6 +8,7 @@ Pure Vanilla Python standard library.
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Set, Optional, Any, Tuple, Union
@@ -18,7 +19,8 @@ from .docgen.utils import (
     extract_by_connection_model_candidates,
 )
 from .docgen.config import DocGenConfig
-from .model_schema import PBIPSemanticModel
+from .measure_analyzer import compute_upstream_measure_refs
+from .model_schema import PBIPSemanticModel, compute_upstream_models, normalize_lineage_tag
 from .report_schema import PBIPReportModel
 
 
@@ -44,6 +46,65 @@ DEFAULT_IGNORED_DIRS = {
 }
 
 
+class _CanonicalDictNode(Mapping):
+    """
+    Lightweight Mapping and attribute-access proxy over a canonical pre-documentation JSON dict.
+    Both attribute access (`node.x`) and mapping subscript/lookup (`node["x"]`, `node.get("x")`,
+    `node.items()`, `node.values()`) wrap nested dicts/lists consistently into `_CanonicalDictNode`.
+    Mutations via setattr are written directly back to the underlying dict so to_dict()
+    always reflects workspace lineage enrichments (e.g. target_model_slug, bound_reports_info).
+    """
+
+    def __init__(self, raw: Dict[str, Any]):
+        object.__setattr__(self, "_raw", raw)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return object.__getattribute__(self, "_raw")
+
+    @staticmethod
+    def _wrap(val: Any) -> Any:
+        if isinstance(val, dict):
+            return _CanonicalDictNode(val)
+        if isinstance(val, list):
+            return [
+                _CanonicalDictNode._wrap(v) if isinstance(v, (dict, list)) else v
+                for v in val
+            ]
+        return val
+
+    def __getattr__(self, name: str) -> Any:
+        raw = object.__getattribute__(self, "_raw")
+        if name in raw:
+            return _CanonicalDictNode._wrap(raw[name])
+        raise AttributeError(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raw = object.__getattribute__(self, "_raw")
+        if isinstance(value, _CanonicalDictNode):
+            value = value.to_dict()
+        raw[name] = value
+
+    def __getitem__(self, key: str) -> Any:
+        raw = object.__getattribute__(self, "_raw")
+        return _CanonicalDictNode._wrap(raw[key])
+
+    def __iter__(self):
+        return iter(object.__getattribute__(self, "_raw"))
+
+    def __len__(self) -> int:
+        return len(object.__getattribute__(self, "_raw"))
+
+    def __bool__(self) -> bool:
+        return bool(object.__getattribute__(self, "_raw"))
+
+    def __contains__(self, key: Any) -> bool:
+        return key in object.__getattribute__(self, "_raw")
+
+    def __repr__(self) -> str:
+        raw = object.__getattribute__(self, "_raw")
+        return f"_CanonicalDictNode({raw!r})"
+
+
 @dataclass
 class DiscoveredArtifact:
     """Base representation of a discovered artifact in a PBIP repository."""
@@ -62,12 +123,20 @@ class DiscoveredModel(DiscoveredArtifact):
     bound_reports: List[str] = field(default_factory=list)  # Report artifact IDs
     tables: List[str] = field(default_factory=list)
     inherited_tables: Dict[str, Optional[str]] = field(default_factory=dict)  # table_name -> inherited_model_name
+    inherited_table_entities: Dict[str, str] = field(default_factory=dict)  # local_table_name -> inherited_entity_name
     table_roles: Dict[str, str] = field(default_factory=dict)  # table_name -> role (FACT, DIM, etc.)
+    table_lineage_tags: Dict[str, str] = field(default_factory=dict)  # lineage_tag_lower -> table_name
+    table_source_lineage_tags: Dict[str, str] = field(default_factory=dict)  # table_name -> source_lineage_tag_lower
+    table_source_lineage_tags_rev: Dict[str, str] = field(default_factory=dict)  # source_lineage_tag_lower -> table_name
     measures: Dict[str, str] = field(default_factory=dict)  # measure_name -> table_name
     inherited_measures: Dict[str, Optional[str]] = field(default_factory=dict)  # measure_name -> inherited_model_name
+    inherited_measure_names: Dict[str, str] = field(default_factory=dict)  # local_measure_name -> inherited_measure_name
+    measure_lineage_tags: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # lineage_tag_lower -> (measure_name, table_name)
+    measure_source_lineage_tags: Dict[str, str] = field(default_factory=dict)  # measure_name -> source_lineage_tag_lower
+    measure_source_lineage_tags_rev: Dict[str, Tuple[str, str]] = field(default_factory=dict)  # source_lineage_tag_lower -> (measure_name, table_name)
     expressions: List[str] = field(default_factory=list)
     functions: List[str] = field(default_factory=list)
-    model_obj: Optional[PBIPSemanticModel] = None
+    model_obj: Optional[Union[PBIPSemanticModel, _CanonicalDictNode]] = None
 
     @property
     def artifact_id(self) -> str:
@@ -136,6 +205,107 @@ class DiscoveredPbip(DiscoveredArtifact):
     artifacts_data: List[Dict[str, Any]] = field(default_factory=list)
 
 
+def populate_model_symbols_from_dict(
+    model: DiscoveredModel,
+    data: Dict[str, Any],
+    config: Optional[DocGenConfig] = None,
+) -> None:
+    """Populates DiscoveredModel symbol indexes from a canonical pre-documentation JSON dict."""
+    active_cfg = config if config is not None else DocGenConfig()
+    scoped_cfg = active_cfg.get_scoped_config(model.artifact_id)
+    model.model_obj = _CanonicalDictNode(data)
+
+    raw_tables = [t for t in (data.get("tables") or []) if isinstance(t, dict) and t.get("name")]
+    model.tables = [
+        t["name"] for t in raw_tables
+        if not scoped_cfg.is_table_excluded(t["name"])
+    ]
+    model.inherited_tables = {
+        t["name"]: t.get("inherited_model_name")
+        for t in raw_tables
+        if (t.get("is_inherited") or t.get("source_type") == "InheritedEntity")
+        and not scoped_cfg.is_table_excluded(t["name"])
+    }
+    model.inherited_table_entities = {
+        t["name"]: (t.get("inherited_entity_name") or t["name"])
+        for t in raw_tables
+        if (t.get("is_inherited") or t.get("source_type") == "InheritedEntity")
+        and not scoped_cfg.is_table_excluded(t["name"])
+    }
+    model.table_roles = {
+        t["name"]: str(t.get("role") or "DIM")
+        for t in raw_tables
+        if not scoped_cfg.is_table_excluded(t["name"])
+    }
+    model.table_lineage_tags = {}
+    model.table_source_lineage_tags = {}
+    model.table_source_lineage_tags_rev = {}
+    for t in raw_tables:
+        t_name = t["name"]
+        if scoped_cfg.is_table_excluded(t_name):
+            continue
+        lt = normalize_lineage_tag(t.get("lineage_tag") or t.get("lineageTag"))
+        if lt:
+            model.table_lineage_tags[lt] = t_name
+        slt = normalize_lineage_tag(t.get("source_lineage_tag") or t.get("sourceLineageTag"))
+        if slt:
+            model.table_source_lineage_tags[t_name] = slt
+            model.table_source_lineage_tags_rev[slt] = t_name
+
+    raw_measures = [m for m in (data.get("measures") or []) if isinstance(m, dict) and m.get("name")]
+    if not raw_measures:
+        for t in raw_tables:
+            t_name = t["name"]
+            for m in (t.get("measures") or []):
+                if isinstance(m, dict) and m.get("name"):
+                    raw_measures.append(m if m.get("table") else {**m, "table": t_name})
+
+    model.measures = {
+        m["name"]: (m.get("table") or m.get("table_name") or "")
+        for m in raw_measures
+        if not scoped_cfg.is_table_excluded(m.get("table") or m.get("table_name") or "")
+    }
+    model.inherited_measures = {
+        m["name"]: m.get("inherited_model_name")
+        for m in raw_measures
+        if (m.get("is_inherited") or m.get("is_external_measure"))
+        and not scoped_cfg.is_table_excluded(m.get("table") or m.get("table_name") or "")
+    }
+    model.inherited_measure_names = {
+        m["name"]: (m.get("inherited_measure_name") or m["name"])
+        for m in raw_measures
+        if (m.get("is_inherited") or m.get("is_external_measure"))
+        and not scoped_cfg.is_table_excluded(m.get("table") or m.get("table_name") or "")
+    }
+    model.measure_lineage_tags = {}
+    model.measure_source_lineage_tags = {}
+    model.measure_source_lineage_tags_rev = {}
+    for m in raw_measures:
+        m_name = m["name"]
+        m_tbl = m.get("table") or m.get("table_name") or ""
+        if scoped_cfg.is_table_excluded(m_tbl):
+            continue
+        lt = normalize_lineage_tag(m.get("lineage_tag") or m.get("lineageTag"))
+        if lt:
+            model.measure_lineage_tags[lt] = (m_name, m_tbl)
+        slt = normalize_lineage_tag(m.get("source_lineage_tag") or m.get("sourceLineageTag"))
+        if slt:
+            model.measure_source_lineage_tags[m_name] = slt
+            model.measure_source_lineage_tags_rev[slt] = (m_name, m_tbl)
+
+    raw_exprs = data.get("expressions") or data.get("shared_queries") or []
+    model.expressions = [
+        (e.get("query_name") or e.get("name") or "")
+        for e in raw_exprs
+        if isinstance(e, dict) and (e.get("query_name") or e.get("name"))
+    ]
+    model.functions = [
+        f.get("name", "")
+        for f in (data.get("functions") or [])
+        if isinstance(f, dict) and f.get("name")
+    ]
+
+
 @dataclass
 class WorkspaceScanResult:
     """Result of scanning a codebase for PBIP artifacts with full lineage and symbol maps."""
@@ -143,6 +313,61 @@ class WorkspaceScanResult:
     models: Dict[str, DiscoveredModel] = field(default_factory=dict)     # key: artifact_id or unique name
     reports: Dict[str, DiscoveredReport] = field(default_factory=dict)   # key: artifact_id or unique name
     pbips: List[DiscoveredPbip] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_model_dict(
+        cls,
+        data: Dict[str, Any],
+        project_name: str,
+        report_model: Optional[Any] = None,
+        root_path: Optional[Path] = None,
+        config: Optional[DocGenConfig] = None,
+        model_obj: Optional[Any] = None,
+    ) -> "WorkspaceScanResult":
+        """
+        Builds a synthetic single-model WorkspaceScanResult from a canonical model
+        dictionary (and optional report model) using the canonical symbol extraction pipeline.
+        """
+        data_dict = data if isinstance(data, dict) else {}
+        effective_root = root_path if root_path is not None else Path(project_name)
+        model_name = data_dict.get("model_name") or project_name
+
+        dm = DiscoveredModel(
+            name=model_name,
+            path=effective_root,
+            rel_path=f"{model_name}.SemanticModel",
+            raw_name=f"{model_name}.SemanticModel",
+            model_format=str(data_dict.get("source_format") or "TMDL"),
+        )
+        populate_model_symbols_from_dict(dm, data_dict, config=config)
+        if model_obj is not None and hasattr(model_obj, "to_dict"):
+            dm.model_obj = model_obj
+
+        synthetic_scan = cls(root_path=effective_root)
+        synthetic_scan.models[dm.artifact_id] = dm
+
+        if report_model is not None:
+            rep_name = (
+                getattr(report_model, "report_name", None)
+                or getattr(report_model, "name", None)
+                or project_name
+            )
+            dr = DiscoveredReport(
+                name=rep_name,
+                path=effective_root,
+                rel_path=f"{rep_name}.Report",
+                raw_name=f"{rep_name}.Report",
+                report_format=str(getattr(report_model, "format", "PBIR")),
+                bound_model_name=model_name,
+                bound_model_id=dm.artifact_id,
+                page_names=[p.display_name for p in (getattr(report_model, "pages", None) or [])],
+                report_obj=report_model,
+            )
+            synthetic_scan.reports[dr.artifact_id] = dr
+            dm.bound_reports.append(dr.artifact_id)
+
+        return synthetic_scan
 
     @property
     def total_artifacts(self) -> int:
@@ -214,11 +439,295 @@ class WorkspaceScanResult:
                     return m
         return None
 
+    @staticmethod
+    def _lookup_table_name_in_model(model: DiscoveredModel, candidate_name: str) -> Optional[str]:
+        if not candidate_name:
+            return None
+        if candidate_name in model.tables:
+            return candidate_name
+        clean = candidate_name.strip("'\"[]").lower()
+        for t in model.tables:
+            if t.strip("'\"[]").lower() == clean:
+                return t
+        return None
+
+    @staticmethod
+    def _lookup_measure_name_in_model(model: DiscoveredModel, candidate_name: str) -> Optional[str]:
+        if not candidate_name:
+            return None
+        if candidate_name in model.measures:
+            return candidate_name
+        clean = candidate_name.strip("[]'\"").lower()
+        for m_k in model.measures:
+            if m_k.strip("[]'\"").lower() == clean:
+                return m_k
+        return None
+
+    def _ordered_candidate_models(
+        self,
+        visited: Set[str],
+        preferred_model_name: Optional[str] = None,
+    ) -> List[DiscoveredModel]:
+        ordered: List[DiscoveredModel] = []
+        seen: Set[str] = set()
+        if preferred_model_name:
+            pref = self.get_model(preferred_model_name)
+            if pref and pref.artifact_id not in visited:
+                ordered.append(pref)
+                seen.add(pref.artifact_id)
+        for m in sorted(self.models.values(), key=lambda x: (x.name.lower(), x.artifact_id)):
+            if m.artifact_id not in visited and m.artifact_id not in seen:
+                ordered.append(m)
+                seen.add(m.artifact_id)
+        return ordered
+
+    def resolve_inherited_table_with_path(
+        self,
+        start_model: DiscoveredModel,
+        local_table_name: str,
+    ) -> Tuple[Optional[DiscoveredModel], str, Optional[str], List[str]]:
+        """
+        3-level cross-model identity resolution for an inherited table (ARC-026 / DEV-099):
+          Level 1: GUID Match via sourceLineageTag (case-insensitive, supports A -> B -> C chains)
+          Level 2: Origin Entity Name (inherited_entity_name) + inherited_model_name
+          Level 3: Local Object Name fallback
+        Returns (origin_model_or_None, resolved_remote_table_name, last_external_model_name, intermediate_hops).
+        """
+        curr: Optional[DiscoveredModel] = start_model
+        curr_tbl = self._lookup_table_name_in_model(start_model, local_table_name) or local_table_name
+        visited: Set[str] = {start_model.artifact_id}
+        last_external_name: Optional[str] = None
+        intermediate_hops: List[str] = []
+
+        while curr is not None:
+            inh_map = getattr(curr, "inherited_tables", {}) or {}
+            inh_entities = getattr(curr, "inherited_table_entities", {}) or {}
+            src_tags = getattr(curr, "table_source_lineage_tags", {}) or {}
+
+            is_inh_here = curr_tbl in inh_map or curr_tbl in src_tags
+            if not is_inh_here:
+                if curr is not start_model:
+                    matched = self._lookup_table_name_in_model(curr, curr_tbl)
+                    if matched:
+                        hops = [h for h in intermediate_hops if h != curr.name]
+                        return curr, matched, None, hops
+                break
+
+            inh_model_name = inh_map.get(curr_tbl)
+            remote_ent = inh_entities.get(curr_tbl) or curr_tbl
+            src_guid = normalize_lineage_tag(src_tags.get(curr_tbl))
+
+            # Level 1: GUID Match via sourceLineageTag
+            if src_guid:
+                candidates = self._ordered_candidate_models(visited, preferred_model_name=inh_model_name)
+                # 1a. Native owner whose lineageTag matches src_guid
+                for cand in candidates:
+                    cand_tags = getattr(cand, "table_lineage_tags", {}) or {}
+                    cand_inh = getattr(cand, "inherited_tables", {}) or {}
+                    if src_guid in cand_tags:
+                        cand_tbl = cand_tags[src_guid]
+                        if cand_tbl not in cand_inh:
+                            hops = [h for h in intermediate_hops if h != cand.name]
+                            return cand, cand_tbl, None, hops
+                # 1b. Intermediate composite model in multi-hop chain (A -> B -> C)
+                next_hop: Optional[Tuple[DiscoveredModel, str]] = None
+                for cand in candidates:
+                    cand_tags = getattr(cand, "table_lineage_tags", {}) or {}
+                    cand_src_rev = getattr(cand, "table_source_lineage_tags_rev", {}) or {}
+                    if src_guid in cand_tags:
+                        next_hop = (cand, cand_tags[src_guid])
+                        break
+                    if src_guid in cand_src_rev:
+                        next_hop = (cand, cand_src_rev[src_guid])
+                        break
+                if next_hop is not None:
+                    cand, cand_tbl = next_hop
+                    visited.add(cand.artifact_id)
+                    if cand.name not in intermediate_hops:
+                        intermediate_hops.append(cand.name)
+                    curr = cand
+                    curr_tbl = cand_tbl
+                    continue
+
+            # Level 2 & 3: Origin Entity Name -> Local Object Name via inherited_model_name
+            if not inh_model_name:
+                break
+            last_external_name = inh_model_name
+            parent = self.get_model(inh_model_name)
+            if not parent or parent.artifact_id in visited:
+                return None, remote_ent, last_external_name, intermediate_hops
+
+            matched_in_parent = self._lookup_table_name_in_model(parent, remote_ent)
+            if not matched_in_parent and remote_ent != curr_tbl:
+                matched_in_parent = self._lookup_table_name_in_model(parent, curr_tbl)
+
+            if not matched_in_parent:
+                return None, remote_ent, last_external_name, intermediate_hops
+
+            visited.add(parent.artifact_id)
+            parent_inh = getattr(parent, "inherited_tables", {}) or {}
+            if matched_in_parent not in parent_inh:
+                hops = [h for h in intermediate_hops if h != parent.name]
+                return parent, matched_in_parent, None, hops
+            if parent.name not in intermediate_hops:
+                intermediate_hops.append(parent.name)
+            curr = parent
+            curr_tbl = matched_in_parent
+
+        if curr is not None and curr is not start_model:
+            matched = self._lookup_table_name_in_model(curr, curr_tbl)
+            if matched:
+                hops = [h for h in intermediate_hops if h != curr.name]
+                return curr, matched, None, hops
+        final_ent = (getattr(curr, "inherited_table_entities", {}) or {}).get(curr_tbl) if curr else None
+        return None, final_ent or curr_tbl, last_external_name, intermediate_hops
+
+    def resolve_inherited_table(
+        self,
+        start_model: DiscoveredModel,
+        local_table_name: str,
+    ) -> Tuple[Optional[DiscoveredModel], str, Optional[str]]:
+        """
+        3-level cross-model identity resolution for an inherited table (ARC-026):
+          Level 1: GUID Match via sourceLineageTag (case-insensitive, supports A -> B -> C chains)
+          Level 2: Origin Entity Name (inherited_entity_name) + inherited_model_name
+          Level 3: Local Object Name fallback
+        Returns (origin_model_or_None, resolved_remote_table_name, last_external_model_name).
+        """
+        origin_dm, remote_name, last_ext, _ = self.resolve_inherited_table_with_path(start_model, local_table_name)
+        return origin_dm, remote_name, last_ext
+
+    def resolve_inherited_measure_with_path(
+        self,
+        start_model: DiscoveredModel,
+        local_measure_name: str,
+    ) -> Tuple[Optional[DiscoveredModel], str, Optional[str], Optional[str], List[str]]:
+        """
+        3-level cross-model identity resolution for an inherited/external measure (ARC-026 / DEV-099):
+          Level 1: GUID Match via sourceLineageTag (case-insensitive, supports A -> B -> C chains)
+          Level 2: EXTERNALMEASURE inherited_measure_name + inherited_model_name
+          Level 3: Local Object Name fallback
+        Returns (origin_model_or_None, resolved_remote_measure_name, resolved_remote_table_name, last_external_model_name, intermediate_hops).
+        """
+        curr: Optional[DiscoveredModel] = start_model
+        curr_meas = self._lookup_measure_name_in_model(start_model, local_measure_name) or local_measure_name
+        visited: Set[str] = {start_model.artifact_id}
+        last_external_name: Optional[str] = None
+        intermediate_hops: List[str] = []
+
+        while curr is not None:
+            inh_map = getattr(curr, "inherited_measures", {}) or {}
+            inh_names = getattr(curr, "inherited_measure_names", {}) or {}
+            src_tags = getattr(curr, "measure_source_lineage_tags", {}) or {}
+            curr_tbl = (getattr(curr, "measures", {}) or {}).get(curr_meas)
+            curr_remote_tbl = (
+                (getattr(curr, "inherited_table_entities", {}) or {}).get(curr_tbl)
+                if curr_tbl
+                else None
+            ) or curr_tbl
+
+            is_inh_here = curr_meas in inh_map or curr_meas in src_tags
+            if not is_inh_here:
+                if curr is not start_model:
+                    matched = self._lookup_measure_name_in_model(curr, curr_meas)
+                    if matched:
+                        hops = [h for h in intermediate_hops if h != curr.name]
+                        return curr, matched, curr.measures.get(matched), None, hops
+                break
+
+            inh_model_name = inh_map.get(curr_meas)
+            remote_m_name = inh_names.get(curr_meas) or curr_meas
+            src_guid = normalize_lineage_tag(src_tags.get(curr_meas))
+
+            # Level 1: GUID Match via sourceLineageTag
+            if src_guid:
+                candidates = self._ordered_candidate_models(visited, preferred_model_name=inh_model_name)
+                # 1a. Native owner whose lineageTag matches src_guid
+                for cand in candidates:
+                    cand_tags = getattr(cand, "measure_lineage_tags", {}) or {}
+                    cand_inh = getattr(cand, "inherited_measures", {}) or {}
+                    if src_guid in cand_tags:
+                        cand_m, cand_t = cand_tags[src_guid]
+                        if cand_m not in cand_inh:
+                            hops = [h for h in intermediate_hops if h != cand.name]
+                            return cand, cand_m, cand_t, None, hops
+                # 1b. Intermediate composite model in multi-hop chain (A -> B -> C)
+                next_hop: Optional[Tuple[DiscoveredModel, str]] = None
+                for cand in candidates:
+                    cand_tags = getattr(cand, "measure_lineage_tags", {}) or {}
+                    cand_src_rev = getattr(cand, "measure_source_lineage_tags_rev", {}) or {}
+                    if src_guid in cand_tags:
+                        next_hop = (cand, cand_tags[src_guid][0])
+                        break
+                    if src_guid in cand_src_rev:
+                        next_hop = (cand, cand_src_rev[src_guid][0])
+                        break
+                if next_hop is not None:
+                    cand, cand_m = next_hop
+                    visited.add(cand.artifact_id)
+                    if cand.name not in intermediate_hops:
+                        intermediate_hops.append(cand.name)
+                    curr = cand
+                    curr_meas = cand_m
+                    continue
+
+            # Level 2 & 3: inherited_measure_name -> local measure name via inherited_model_name
+            if not inh_model_name:
+                break
+            last_external_name = inh_model_name
+            parent = self.get_model(inh_model_name)
+            if not parent or parent.artifact_id in visited:
+                return None, remote_m_name, curr_remote_tbl, last_external_name, intermediate_hops
+
+            matched_in_parent = self._lookup_measure_name_in_model(parent, remote_m_name)
+            if not matched_in_parent and remote_m_name != curr_meas:
+                matched_in_parent = self._lookup_measure_name_in_model(parent, curr_meas)
+
+            if not matched_in_parent:
+                return None, remote_m_name, curr_remote_tbl, last_external_name, intermediate_hops
+
+            visited.add(parent.artifact_id)
+            parent_inh = getattr(parent, "inherited_measures", {}) or {}
+            if matched_in_parent not in parent_inh:
+                hops = [h for h in intermediate_hops if h != parent.name]
+                return parent, matched_in_parent, parent.measures.get(matched_in_parent), None, hops
+            if parent.name not in intermediate_hops:
+                intermediate_hops.append(parent.name)
+            curr = parent
+            curr_meas = matched_in_parent
+
+        if curr is not None and curr is not start_model:
+            matched = self._lookup_measure_name_in_model(curr, curr_meas)
+            if matched:
+                hops = [h for h in intermediate_hops if h != curr.name]
+                return curr, matched, curr.measures.get(matched), None, hops
+        final_m = (getattr(curr, "inherited_measure_names", {}) or {}).get(curr_meas) if curr else None
+        final_tbl = (getattr(curr, "measures", {}) or {}).get(curr_meas) if curr else None
+        if curr and final_tbl:
+            final_tbl = (getattr(curr, "inherited_table_entities", {}) or {}).get(final_tbl) or final_tbl
+        return None, final_m or curr_meas, final_tbl, last_external_name, intermediate_hops
+
+    def resolve_inherited_measure(
+        self,
+        start_model: DiscoveredModel,
+        local_measure_name: str,
+    ) -> Tuple[Optional[DiscoveredModel], str, Optional[str], Optional[str]]:
+        """
+        3-level cross-model identity resolution for an inherited/external measure (ARC-026):
+          Level 1: GUID Match via sourceLineageTag (case-insensitive, supports A -> B -> C chains)
+          Level 2: EXTERNALMEASURE inherited_measure_name + inherited_model_name
+          Level 3: Local Object Name fallback
+        Returns (origin_model_or_None, resolved_remote_measure_name, resolved_remote_table_name, last_external_model_name).
+        """
+        origin_dm, remote_m, remote_t, last_ext, _ = self.resolve_inherited_measure_with_path(start_model, local_measure_name)
+        return origin_dm, remote_m, remote_t, last_ext
+
     def find_measure(self, measure_name: str, preferred_model: Optional[str] = None) -> List[Tuple[DiscoveredModel, str]]:
         """
         Searches all models in the workspace for a measure by name.
         Returns list of (DiscoveredModel, table_name) tuples.
-        Prioritizes native (non-inherited) measures over composite/inherited ones.
+        Prioritizes native (non-inherited) measures over composite/inherited ones,
+        using the 3-level cross-model identity hierarchy when ascending from preferred_model.
         """
         results: List[Tuple[DiscoveredModel, str]] = []
         clean_m_name = measure_name.strip("[]'\"").lower()
@@ -228,13 +737,16 @@ class WorkspaceScanResult:
             if pm:
                 for m_k, tbl in pm.measures.items():
                     if m_k.strip("[]'\"").lower() == clean_m_name:
-                        inh_m = pm.inherited_measures.get(m_k) if hasattr(pm, "inherited_measures") else None
-                        if inh_m:
-                            src_m = self.get_model(inh_m)
-                            if src_m:
-                                src_tbl = src_m.measures.get(m_k, tbl)
-                                results.append((src_m, src_tbl))
-                        results.append((pm, tbl))
+                        is_inh_pm = (
+                            (hasattr(pm, "inherited_measures") and m_k in pm.inherited_measures)
+                            or (hasattr(pm, "measure_source_lineage_tags") and m_k in pm.measure_source_lineage_tags)
+                        )
+                        if is_inh_pm:
+                            src_m, _, src_tbl, _ = self.resolve_inherited_measure(pm, m_k)
+                            if src_m is not None:
+                                results.append((src_m, src_tbl or tbl))
+                        if (pm, tbl) not in results:
+                            results.append((pm, tbl))
 
         native_matches = []
         inherited_matches = []
@@ -261,7 +773,8 @@ class WorkspaceScanResult:
     def find_table(self, table_name: str, preferred_model: Optional[str] = None) -> List[DiscoveredModel]:
         """
         Searches all models in the workspace for a table by name.
-        Prioritizes native (non-inherited) tables over composite/inherited ones.
+        Prioritizes native (non-inherited) tables over composite/inherited ones,
+        using the 3-level cross-model identity hierarchy when ascending from preferred_model.
         """
         results: List[DiscoveredModel] = []
         clean_t_name = table_name.strip("'\"[]").lower()
@@ -271,12 +784,16 @@ class WorkspaceScanResult:
             if pm:
                 for t in pm.tables:
                     if t.strip("'\"[]").lower() == clean_t_name:
-                        inh_m = pm.inherited_tables.get(t) if hasattr(pm, "inherited_tables") else None
-                        if inh_m:
-                            src_m = self.get_model(inh_m)
-                            if src_m and src_m not in results:
+                        is_inh_pm = (
+                            (hasattr(pm, "inherited_tables") and t in pm.inherited_tables)
+                            or (hasattr(pm, "table_source_lineage_tags") and t in pm.table_source_lineage_tags)
+                        )
+                        if is_inh_pm:
+                            src_m, _, _ = self.resolve_inherited_table(pm, t)
+                            if src_m is not None and src_m not in results:
                                 results.append(src_m)
-                        results.append(pm)
+                        if pm not in results:
+                            results.append(pm)
                         break
 
         native_matches = []
@@ -325,6 +842,14 @@ class WorkspaceScanResult:
             "POWERBI",
         }
 
+        def _register_via_dep(m_id: str, model: DiscoveredModel, via_raw: Optional[str]) -> None:
+            if not via_raw or not isinstance(via_raw, str):
+                return
+            for part in re.split(r"\s*(?:→|,)\s*", via_raw):
+                cand = part.strip()
+                if cand:
+                    _register_dep(m_id, model, cand)
+
         for m_id, model in self.models.items():
             for t_name, inh_m in getattr(model, "inherited_tables", {}).items():
                 _register_dep(m_id, model, inh_m)
@@ -334,27 +859,45 @@ class WorkspaceScanResult:
                 for up_item in getattr(model.model_obj, "upstream_models", []) or []:
                     up_name = (
                         up_item.get("name")
-                        if isinstance(up_item, dict)
+                        if isinstance(up_item, Mapping)
                         else getattr(up_item, "name", None)
                     )
                     _register_dep(m_id, model, up_name)
+                    up_via = (
+                        up_item.get("via_model")
+                        if isinstance(up_item, Mapping)
+                        else getattr(up_item, "via_model", None)
+                    )
+                    _register_via_dep(m_id, model, up_via)
                 for ds in getattr(model.model_obj, "data_sources_summary", []) or []:
-                    s_db = ds.get("database") if isinstance(ds, dict) else getattr(ds, "database", None)
-                    s_type = ds.get("source_type") if isinstance(ds, dict) else getattr(ds, "source_type", None)
-                    is_rem = ds.get("is_remote_model", False) if isinstance(ds, dict) else getattr(ds, "is_remote_model", False)
+                    s_db = (
+                        ds.get("target_model_name") or ds.get("database")
+                        if isinstance(ds, Mapping)
+                        else (getattr(ds, "target_model_name", None) or getattr(ds, "database", None))
+                    )
+                    s_type = ds.get("source_type") if isinstance(ds, Mapping) else getattr(ds, "source_type", None)
+                    is_rem = ds.get("is_remote_model", False) if isinstance(ds, Mapping) else getattr(ds, "is_remote_model", False)
                     if s_db and s_db != "—":
                         s_type_up = str(s_type or "").upper()
                         if s_type_up in remote_source_types or is_rem or self.get_model(s_db) is not None:
                             _register_dep(m_id, model, s_db)
                 for t in getattr(model.model_obj, "tables", []):
-                    inh = getattr(t, "inherited_model_name", None)
+                    inh = t.get("inherited_model_name") if isinstance(t, Mapping) else getattr(t, "inherited_model_name", None)
                     _register_dep(m_id, model, inh)
-                    for s in getattr(t, "root_data_sources", []):
-                        s_db = getattr(s, "database", None) if hasattr(s, "database") else (s.get("database") if isinstance(s, dict) else None)
+                    inh_via = t.get("inherited_via_model") if isinstance(t, Mapping) else getattr(t, "inherited_via_model", None)
+                    _register_via_dep(m_id, model, inh_via)
+                    for s in (t.get("root_data_sources", []) if isinstance(t, Mapping) else getattr(t, "root_data_sources", [])):
+                        s_db = (
+                            (getattr(s, "target_model_name", None) or getattr(s, "database", None))
+                            if not isinstance(s, Mapping)
+                            else (s.get("target_model_name") or s.get("database"))
+                        )
                         _register_dep(m_id, model, s_db)
                 for meas in getattr(model.model_obj, "measures", []):
-                    inh = getattr(meas, "inherited_model_name", None)
+                    inh = meas.get("inherited_model_name") if isinstance(meas, Mapping) else getattr(meas, "inherited_model_name", None)
                     _register_dep(m_id, model, inh)
+                    inh_via = meas.get("inherited_via_model") if isinstance(meas, Mapping) else getattr(meas, "inherited_via_model", None)
+                    _register_via_dep(m_id, model, inh_via)
         return deps
 
     def get_downstream_reports(self, model_key: str) -> List[Dict[str, Any]]:
@@ -549,12 +1092,14 @@ class CodebaseScanner:
 
             # Check if current directory is a SemanticModel or Report
             if current_path.suffix.lower() == ".semanticmodel":
-                model_paths.append(current_path)
+                if self.config.read_models:
+                    model_paths.append(current_path)
                 dirs.clear()  # Do not descend inside artifact directory
                 continue
 
             if current_path.suffix.lower() == ".report":
-                report_paths.append(current_path)
+                if self.config.read_reports:
+                    report_paths.append(current_path)
                 dirs.clear()  # Do not descend inside artifact directory
                 continue
 
@@ -564,36 +1109,67 @@ class CodebaseScanner:
                 f_path = current_path / file_name
 
                 if f_lower.endswith(".pbip"):
-                    pbip_paths.append(f_path)
+                    if self.config.read_models or self.config.read_reports:
+                        pbip_paths.append(f_path)
                 elif f_lower == "model.bim":
                     # Only treat as standalone if not inside a .SemanticModel
-                    if not any(p.suffix.lower() == ".semanticmodel" for p in f_path.parents):
+                    if self.config.read_models and not any(p.suffix.lower() == ".semanticmodel" for p in f_path.parents):
                         standalone_bim_paths.append(f_path)
 
-        # 2. Ingest Discovered Models
-        for m_path in model_paths:
-            self._ingest_model_dir(m_path, result, populate_symbols=populate_symbols)
+        # 2. Ingest Discovered Models (Ingestion Scope: read_models)
+        if self.config.read_models:
+            for m_path in model_paths:
+                self._ingest_model_dir(m_path, result, populate_symbols=populate_symbols)
 
-        for bim_path in standalone_bim_paths:
-            self._ingest_standalone_bim(bim_path, result, populate_symbols=populate_symbols)
+            for bim_path in standalone_bim_paths:
+                self._ingest_standalone_bim(bim_path, result, populate_symbols=populate_symbols)
 
-        # 3. Ingest Discovered Reports
-        for r_path in report_paths:
-            self._ingest_report_dir(r_path, result, populate_symbols=populate_symbols)
+        # 3. Ingest Discovered Reports (Ingestion Scope: read_reports)
+        if self.config.read_reports:
+            for r_path in report_paths:
+                self._ingest_report_dir(r_path, result, populate_symbols=populate_symbols)
 
         # 4. Ingest Discovered PBIP files
-        for p_path in pbip_paths:
-            self._ingest_pbip_file(p_path, result)
+        if self.config.read_models or self.config.read_reports:
+            for p_path in pbip_paths:
+                self._ingest_pbip_file(p_path, result)
 
         # 5. Resolve Lineage & Bindings
         self._resolve_lineage(result)
 
         return result
 
+    @staticmethod
+    def _is_canonical_model_dict(data: Any) -> bool:
+        """Checks whether a parsed JSON payload conforms to the canonical semantic model extract schema."""
+        return isinstance(data, dict) and (
+            "model_name" in data or isinstance(data.get("tables"), list)
+        )
+
+    @staticmethod
+    def _read_extracted_model_json(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """
+        Reads and validates a canonical semantic model JSON file once (UTF-8 with optional BOM).
+        Returns (parsed_dict, error_message).
+        """
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.loads(f.read())
+        except Exception as exc:
+            return None, f"Failed to parse JSON file '{path}': {exc}"
+
+        if not CodebaseScanner._is_canonical_model_dict(data):
+            return None, (
+                f"JSON file '{path}' is not a valid canonical semantic model extract "
+                f"(expected a JSON object containing 'model_name' or a 'tables' list)."
+            )
+
+        return data, None
+
     def _is_single_direct_target(self, path: Path) -> bool:
-        """Determines if the root path itself is an individual model or report."""
+        """Determines if the root path itself is an individual model, extracted JSON, or report."""
         if path.is_file():
-            if path.suffix.lower() in (".pbip", ".bim") or path.name.lower() in ("model.bim", "report.json"):
+            if path.suffix.lower() in (".pbip", ".bim", ".json") or path.name.lower() in ("model.bim", "report.json"):
                 return True
         elif path.is_dir():
             s = path.suffix.lower()
@@ -603,31 +1179,112 @@ class CodebaseScanner:
                 return True
             if (path / "definition" / "model.tmdl").is_file() or (path / "model.tmdl").is_file():
                 return True
-            if (path / "definition.pbir").is_file() or (path / "report.json").is_file():
+            if (
+                (path / "definition.pbir").is_file()
+                or (path / "report.json").is_file()
+                or (path / "definition" / "definition.pbir").is_file()
+                or (path / "definition" / "report.json").is_file()
+            ):
                 return True
         return False
 
+    def _is_report_dir(self, path: Path) -> bool:
+        """Checks whether a directory matches PBIR, PBIR-Enhanced, or Legacy report layout."""
+        s = path.suffix.lower()
+        return (
+            s == ".report"
+            or (path / "definition.pbir").is_file()
+            or (path / "report.json").is_file()
+            or (path / "definition" / "definition.pbir").is_file()
+            or (path / "definition" / "report.json").is_file()
+        )
+
+    def _is_model_dir(self, path: Path) -> bool:
+        """Checks whether a directory matches a SemanticModel (TMDL or BIM) layout."""
+        s = path.suffix.lower()
+        return (
+            s == ".semanticmodel"
+            or (path / "model.bim").is_file()
+            or (path / "definition" / "model.tmdl").is_file()
+            or (path / "model.tmdl").is_file()
+        )
+
     def _process_direct_target(self, path: Path, result: WorkspaceScanResult, populate_symbols: bool):
-        """Processes a single target directly provided as root."""
+        """Processes a single target directly provided as root, honoring Ingestion Scope toggles."""
         if path.is_file():
-            if path.suffix.lower() == ".pbip":
+            suffix = path.suffix.lower()
+            name_lower = path.name.lower()
+            if suffix == ".pbip":
+                if not self.config.read_models and not self.config.read_reports:
+                    return
                 self._ingest_pbip_file(path, result)
-                # Also inspect siblings of the pbip
                 parent = path.parent
+                seen_paths: Set[Path] = set()
+                pbip_entry = result.pbips[-1] if result.pbips else None
+                if pbip_entry and pbip_entry.artifacts_data:
+                    for art in pbip_entry.artifacts_data:
+                        if not isinstance(art, dict):
+                            continue
+                        for art_key, art_info in art.items():
+                            if not isinstance(art_info, dict) or not art_info.get("path"):
+                                continue
+                            art_p = (parent / art_info["path"]).resolve()
+                            if not art_p.exists() or art_p in seen_paths:
+                                continue
+                            k_low = art_key.lower()
+                            if k_low in ("semanticmodel", "dataset", "model"):
+                                if self.config.read_models:
+                                    if art_p.is_dir():
+                                        self._ingest_model_dir(art_p, result, populate_symbols=populate_symbols)
+                                        seen_paths.add(art_p)
+                                    elif art_p.is_file():
+                                        self._ingest_standalone_bim(art_p, result, populate_symbols=populate_symbols)
+                                        seen_paths.add(art_p)
+                            elif k_low == "report":
+                                if self.config.read_reports and art_p.is_dir():
+                                    self._ingest_report_dir(art_p, result, populate_symbols=populate_symbols)
+                                    seen_paths.add(art_p)
+
+                # Also inspect siblings of the pbip
                 for child in parent.iterdir():
-                    if child.is_dir() and child.suffix.lower() == ".semanticmodel":
-                        self._ingest_model_dir(child, result, populate_symbols=populate_symbols)
-                    elif child.is_dir() and child.suffix.lower() == ".report":
-                        self._ingest_report_dir(child, result, populate_symbols=populate_symbols)
-            elif path.name.lower() == "model.bim":
+                    if child.resolve() in seen_paths:
+                        continue
+                    if child.is_dir():
+                        if child.suffix.lower() == ".semanticmodel":
+                            if self.config.read_models:
+                                self._ingest_model_dir(child, result, populate_symbols=populate_symbols)
+                        elif self._is_report_dir(child):
+                            if self.config.read_reports:
+                                self._ingest_report_dir(child, result, populate_symbols=populate_symbols)
+                    elif child.is_file() and child.name.lower() == "model.bim":
+                        if self.config.read_models:
+                            self._ingest_standalone_bim(child, result, populate_symbols=populate_symbols)
+            elif name_lower == "model.bim" or suffix == ".bim":
+                if not self.config.read_models:
+                    return
                 self._ingest_standalone_bim(path, result, populate_symbols=populate_symbols)
-            elif path.name.lower() == "report.json":
-                self._ingest_report_dir(path.parent, result, populate_symbols=populate_symbols)
+            elif name_lower == "report.json":
+                if not self.config.read_reports:
+                    return
+                report_dir = path.parent.parent if path.parent.name.lower() == "definition" else path.parent
+                self._ingest_report_dir(report_dir, result, populate_symbols=populate_symbols)
+            elif suffix == ".json":
+                if not self.config.read_models:
+                    return
+                data, err = self._read_extracted_model_json(path)
+                if err is not None:
+                    result.errors.append(err)
+                    return
+                self._ingest_extracted_json(path, result, populate_symbols=populate_symbols, parsed_data=data)
         else:
             s = path.suffix.lower()
-            if s == ".semanticmodel" or (path / "model.bim").is_file() or (path / "definition" / "model.tmdl").is_file():
+            if self._is_model_dir(path) and s != ".report":
+                if not self.config.read_models:
+                    return
                 self._ingest_model_dir(path, result, populate_symbols=populate_symbols)
-            elif s == ".report" or (path / "definition.pbir").is_file() or (path / "report.json").is_file():
+            elif self._is_report_dir(path):
+                if not self.config.read_reports:
+                    return
                 self._ingest_report_dir(path, result, populate_symbols=populate_symbols)
 
     def _ingest_model_dir(self, model_path: Path, result: WorkspaceScanResult, populate_symbols: bool):
@@ -688,6 +1345,56 @@ class CodebaseScanner:
 
         key = discovered.artifact_id or clean_name
         result.models[key] = discovered
+
+    def _ingest_extracted_json(
+        self,
+        json_path: Path,
+        result: WorkspaceScanResult,
+        populate_symbols: bool,
+        parsed_data: Optional[Dict[str, Any]] = None,
+    ):
+        """Ingests a canonical pre-documentation JSON file produced by `pbip-doc extract`."""
+        if parsed_data is None:
+            data, err = self._read_extracted_model_json(json_path)
+            if err is not None or data is None:
+                if err:
+                    result.errors.append(err)
+                return
+        else:
+            data = parsed_data
+            if not isinstance(data, dict):
+                return
+
+        raw_model_name = data.get("model_name") or data.get("project_name") or json_path.stem
+        clean_name = clean_project_name(str(raw_model_name))
+        raw_name = json_path.name
+        try:
+            rel_path = str(json_path.relative_to(self.root_path))
+            if rel_path == ".":
+                rel_path = json_path.name
+        except ValueError:
+            rel_path = json_path.name
+
+        model_format = str(data.get("source_format") or "JSON")
+        discovered = DiscoveredModel(
+            name=clean_name,
+            path=json_path,
+            rel_path=rel_path,
+            raw_name=raw_name,
+            model_format=model_format,
+            is_standalone_bim=False,
+            definition_path=json_path,
+        )
+
+        if populate_symbols:
+            self._populate_model_symbols_from_dict(discovered, data)
+
+        key = discovered.artifact_id or clean_name
+        result.models[key] = discovered
+
+    def _populate_model_symbols_from_dict(self, model: DiscoveredModel, data: Dict[str, Any]):
+        """Populates DiscoveredModel symbol indexes from a canonical pre-documentation JSON dict."""
+        populate_model_symbols_from_dict(model, data, config=self.config)
 
     def _ingest_report_dir(self, report_path: Path, result: WorkspaceScanResult, populate_symbols: bool):
         raw_name = report_path.name
@@ -798,11 +1505,30 @@ class CodebaseScanner:
                 if (getattr(t, "is_inherited", False) or getattr(t, "source_type", "") == "InheritedEntity")
                 and not scoped_cfg.is_table_excluded(t.name)
             }
+            model.inherited_table_entities = {
+                t.name: (getattr(t, "inherited_entity_name", None) or t.name)
+                for t in parsed_model.tables
+                if (getattr(t, "is_inherited", False) or getattr(t, "source_type", "") == "InheritedEntity")
+                and not scoped_cfg.is_table_excluded(t.name)
+            }
             model.table_roles = {
                 t.name: (t.role.value if hasattr(t.role, "value") else str(t.role))
                 for t in parsed_model.tables
                 if not scoped_cfg.is_table_excluded(t.name)
             }
+            model.table_lineage_tags = {}
+            model.table_source_lineage_tags = {}
+            model.table_source_lineage_tags_rev = {}
+            for t in parsed_model.tables:
+                if scoped_cfg.is_table_excluded(t.name):
+                    continue
+                lt = normalize_lineage_tag(getattr(t, "lineage_tag", None))
+                if lt:
+                    model.table_lineage_tags[lt] = t.name
+                slt = normalize_lineage_tag(getattr(t, "source_lineage_tag", None))
+                if slt:
+                    model.table_source_lineage_tags[t.name] = slt
+                    model.table_source_lineage_tags_rev[slt] = t.name
             model.measures = {
                 m.name: (m.table if hasattr(m, 'table') else getattr(m, 'table_name', ''))
                 for m in parsed_model.measures
@@ -814,6 +1540,26 @@ class CodebaseScanner:
                 if (getattr(m, "is_inherited", False) or getattr(m, "is_external_measure", False))
                 and not scoped_cfg.is_table_excluded(getattr(m, 'table', getattr(m, 'table_name', '')))
             }
+            model.inherited_measure_names = {
+                m.name: (getattr(m, "inherited_measure_name", None) or m.name)
+                for m in parsed_model.measures
+                if (getattr(m, "is_inherited", False) or getattr(m, "is_external_measure", False))
+                and not scoped_cfg.is_table_excluded(getattr(m, 'table', getattr(m, 'table_name', '')))
+            }
+            model.measure_lineage_tags = {}
+            model.measure_source_lineage_tags = {}
+            model.measure_source_lineage_tags_rev = {}
+            for m in parsed_model.measures:
+                m_tbl = m.table if hasattr(m, 'table') else getattr(m, 'table_name', '')
+                if scoped_cfg.is_table_excluded(m_tbl):
+                    continue
+                lt = normalize_lineage_tag(getattr(m, "lineage_tag", None))
+                if lt:
+                    model.measure_lineage_tags[lt] = (m.name, m_tbl)
+                slt = normalize_lineage_tag(getattr(m, "source_lineage_tag", None))
+                if slt:
+                    model.measure_source_lineage_tags[m.name] = slt
+                    model.measure_source_lineage_tags_rev[slt] = (m.name, m_tbl)
             model.expressions = [
                 getattr(e, 'name', getattr(e, 'query_name', ''))
                 for e in parsed_model.expressions
@@ -928,28 +1674,159 @@ class CodebaseScanner:
                     report.is_external_model = True
 
         # 4. Inject cross-model workspace linkability into pre-documentation model objects
+        # Phase 4a: Pre-resolve all multi-hop table/measure chains before mutating symbol maps
+        # so multi-hop traversal (e.g. D -> C -> B -> A) is 100% independent of model iteration order.
+        _PLACEHOLDER_MODELS = ("Remote Semantic Model", "Remote Model")
+        pre_resolved_tables: Dict[Tuple[str, str], Tuple[Optional[DiscoveredModel], str, List[str]]] = {}
+        pre_resolved_measures: Dict[Tuple[str, str], Tuple[Optional[DiscoveredModel], str, List[str]]] = {}
         for model in result.models.values():
             if not model.model_obj:
                 continue
-            for up in getattr(model.model_obj, "upstream_models", []):
-                target_dm = result.get_model(up.name)
-                if target_dm:
-                    up.is_in_workspace = True
-                    up.target_model_slug = sanitize_filename(target_dm.name)
-            for src in getattr(model.model_obj, "data_sources_summary", []):
-                if src.database and src.database != "—":
-                    target_dm = result.get_model(src.database)
-                    if target_dm:
-                        src.is_in_workspace = True
-                        src.target_model_slug = sanitize_filename(target_dm.name)
-                        src.is_remote_model = True
             for t in getattr(model.model_obj, "tables", []):
-                if getattr(t, "inherited_model_name", None):
-                    target_dm = result.get_model(t.inherited_model_name)
-                    if target_dm:
-                        t.target_model_slug = sanitize_filename(target_dm.name)
+                is_inh_t = bool(
+                    getattr(t, "is_inherited", False)
+                    or getattr(t, "source_type", "") == "InheritedEntity"
+                    or getattr(t, "inherited_model_name", None)
+                )
+                if is_inh_t:
+                    origin_dm, origin_t_name, _, hops = result.resolve_inherited_table_with_path(model, t.name)
+                    pre_resolved_tables[(model.artifact_id, t.name)] = (origin_dm, origin_t_name, hops)
             for m in getattr(model.model_obj, "measures", []):
-                if getattr(m, "inherited_model_name", None):
-                    target_dm = result.get_model(m.inherited_model_name)
+                is_inh_m = bool(
+                    getattr(m, "is_inherited", False)
+                    or getattr(m, "is_external_measure", False)
+                    or getattr(m, "inherited_model_name", None)
+                )
+                if is_inh_m:
+                    origin_dm, origin_m_name, _, _, hops = result.resolve_inherited_measure_with_path(model, m.name)
+                    pre_resolved_measures[(model.artifact_id, m.name)] = (origin_dm, origin_m_name, hops)
+
+        # Phase 4b: Apply resolved workspace links, deepest owner, intermediate via_model, and upstream summaries
+        for model in result.models.values():
+            if not model.model_obj:
+                continue
+
+            def _resolve_source_workspace_link(src_obj: Any, allow_db_match: bool = False) -> None:
+                if src_obj is None:
+                    return
+                is_rem = bool(getattr(src_obj, "is_remote_model", False))
+                cand_name = getattr(src_obj, "target_model_name", None) or getattr(src_obj, "database", None)
+                if not cand_name or cand_name == "—":
+                    return
+                if not is_rem and not allow_db_match:
+                    return
+                target_dm = result.get_model(cand_name)
+                if target_dm:
+                    src_obj.is_in_workspace = True
+                    src_obj.target_model_slug = sanitize_filename(target_dm.name)
+                    src_obj.is_remote_model = True
+                    if not getattr(src_obj, "target_model_name", None):
+                        src_obj.target_model_name = target_dm.name
+                elif is_rem and not getattr(src_obj, "target_model_name", None):
+                    src_obj.target_model_name = cand_name
+
+            def _compute_via_model(
+                origin_dm: DiscoveredModel,
+                hops: List[str],
+                prev_inh: Optional[str],
+            ) -> Optional[str]:
+                clean_hops = [h for h in hops if h and h != origin_dm.name and h != model.name]
+                if clean_hops:
+                    return " \u2192 ".join(clean_hops)
+                if prev_inh and prev_inh not in _PLACEHOLDER_MODELS and prev_inh != origin_dm.name:
+                    prev_dm = result.get_model(prev_inh)
+                    if prev_dm is not None and prev_dm.name != origin_dm.name and prev_dm.name != model.name:
+                        return prev_dm.name
+                return None
+
+            for up in getattr(model.model_obj, "upstream_models", []) or []:
+                up_name = up.get("name") if isinstance(up, Mapping) else getattr(up, "name", None)
+                if not up_name:
+                    continue
+                target_dm = result.get_model(up_name)
+                if target_dm:
+                    if isinstance(up, dict):
+                        up["is_in_workspace"] = True
+                        up["target_model_slug"] = sanitize_filename(target_dm.name)
+                    else:
+                        up.is_in_workspace = True
+                        up.target_model_slug = sanitize_filename(target_dm.name)
+            for src in getattr(model.model_obj, "data_sources_summary", []):
+                _resolve_source_workspace_link(src, allow_db_match=True)
+            for expr in getattr(model.model_obj, "expressions", []) or []:
+                for src in getattr(expr, "root_sources", []) or []:
+                    _resolve_source_workspace_link(src)
+            for expr in getattr(model.model_obj, "shared_queries", []) or []:
+                for src in getattr(expr, "root_sources", []) or []:
+                    _resolve_source_workspace_link(src)
+            recompute_upstreams = False
+            for t in getattr(model.model_obj, "tables", []):
+                key_t = (model.artifact_id, t.name)
+                if key_t in pre_resolved_tables:
+                    origin_dm, origin_t_name, hops = pre_resolved_tables[key_t]
+                    prev_inh = getattr(t, "inherited_model_name", None)
+                    if origin_dm is not None:
+                        t.target_model_slug = sanitize_filename(origin_dm.name)
+                        if prev_inh != origin_dm.name:
+                            recompute_upstreams = True
+                        t.inherited_model_name = origin_dm.name
+                        via_val = _compute_via_model(origin_dm, hops, prev_inh)
+                        if getattr(t, "inherited_via_model", None) != via_val:
+                            recompute_upstreams = True
+                        t.inherited_via_model = via_val
+                        if origin_t_name:
+                            t.inherited_entity_name = origin_t_name
+                            model.inherited_table_entities[t.name] = origin_t_name
+                        model.inherited_tables[t.name] = origin_dm.name
+                    elif prev_inh:
+                        target_dm = result.get_model(prev_inh)
+                        if target_dm:
+                            t.target_model_slug = sanitize_filename(target_dm.name)
+                for src in getattr(t, "root_data_sources", []) or []:
+                    _resolve_source_workspace_link(src)
+                pq_lin = getattr(t, "power_query_lineage", None)
+                if pq_lin is not None:
+                    for src in getattr(pq_lin, "root_sources", []) or []:
+                        _resolve_source_workspace_link(src)
+            for m in getattr(model.model_obj, "measures", []):
+                key_m = (model.artifact_id, m.name)
+                if key_m in pre_resolved_measures:
+                    origin_dm, origin_m_name, hops = pre_resolved_measures[key_m]
+                    prev_inh = getattr(m, "inherited_model_name", None)
+                    if origin_dm is not None:
+                        m.target_model_slug = sanitize_filename(origin_dm.name)
+                        if prev_inh != origin_dm.name:
+                            recompute_upstreams = True
+                        m.inherited_model_name = origin_dm.name
+                        via_val = _compute_via_model(origin_dm, hops, prev_inh)
+                        if getattr(m, "inherited_via_model", None) != via_val:
+                            recompute_upstreams = True
+                        m.inherited_via_model = via_val
+                        if origin_m_name:
+                            m.inherited_measure_name = origin_m_name
+                            model.inherited_measure_names[m.name] = origin_m_name
+                        model.inherited_measures[m.name] = origin_dm.name
+                    elif prev_inh:
+                        target_dm = result.get_model(prev_inh)
+                        if target_dm:
+                            m.target_model_slug = sanitize_filename(target_dm.name)
+
+            if recompute_upstreams:
+                new_ups = compute_upstream_models(
+                    getattr(model.model_obj, "tables", []) or [],
+                    getattr(model.model_obj, "measures", []) or [],
+                )
+                for up in new_ups:
+                    target_dm = result.get_model(up.name)
                     if target_dm:
-                        m.target_model_slug = sanitize_filename(target_dm.name)
+                        up.is_in_workspace = True
+                        up.target_model_slug = sanitize_filename(target_dm.name)
+                if isinstance(model.model_obj, _CanonicalDictNode):
+                    model.model_obj.upstream_models = [u.to_dict() for u in new_ups]
+                else:
+                    model.model_obj.upstream_models = new_ups
+
+            compute_upstream_measure_refs(
+                getattr(model.model_obj, "tables", []) or [],
+                getattr(model.model_obj, "measures", []) or [],
+            )

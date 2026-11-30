@@ -41,8 +41,6 @@ Documentation = "https://github.com/mazzolenifsimone/pbip-doc#readme"
 
 [project.scripts]
 pbip-doc = "pbip_doc.cli:main"
-pbipdoc = "pbip_doc.cli:main"
-pbip-doc-gen = "pbip_doc.cli:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "pbip_doc.__version__"}

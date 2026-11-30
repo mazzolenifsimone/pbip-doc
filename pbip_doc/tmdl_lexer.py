@@ -5,15 +5,18 @@ Provides robust indentation-aware tokenization and hierarchical block parsing.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Set, Optional, Tuple, Any
+from typing import List, Dict, Set, Optional, Tuple
 import re
 import textwrap
 
 STRUCTURAL_KEYWORDS = {
     # Top-level (indent 0)
-    "table", "model", "database", "relationship", "expression", "culture", "role", "function", "createOrReplace",
-    # Member-level (indent 1)
-    "column", "measure", "partition", "hierarchy", "level", "calculationGroup", "calculationItem", "refreshPolicy",
+    "table", "model", "database", "relationship", "expression", "culture", "cultureInfo",
+    "perspective", "role", "function", "createOrReplace",
+    # Member-level (indent 1+)
+    "column", "measure", "partition", "hierarchy", "level", "calculationGroup", "calculationItem",
+    "formatStringDefinition", "refreshPolicy", "perspectiveTable", "perspectiveMeasure", "perspectiveColumn",
+    "perspectiveHierarchy", "translations",
 }
 
 BOOLEAN_FLAGS = {
@@ -23,13 +26,13 @@ BOOLEAN_FLAGS = {
 }
 
 KNOWN_PROPERTIES = {
-    "dataType", "formatString", "displayFolder", "lineageTag", "sourceColumn",
+    "dataType", "formatString", "formatStringDefinition", "displayFolder", "lineageTag", "sourceLineageTag", "sourceColumn",
     "summarizeBy", "dataCategory", "sortByColumn", "description", "source",
-    "mode", "entityName", "expressionSource", "queryGroup", "policyType",
+    "mode", "entityName", "schemaName", "expressionSource", "state", "queryGroup", "policyType",
     "rollingWindowPeriods", "rollingWindowGranularity", "incrementalPeriods",
     "incrementalGranularity", "pollingExpression", "sourceExpression",
     "fromColumn", "toColumn", "crossFilteringBehavior", "fromCardinality",
-    "toCardinality", "precedence", "extendedProperty", "annotation", "sourceProviderType",
+    "toCardinality", "precedence", "ordinal", "column", "extendedProperty", "annotation", "sourceProviderType",
 }
 
 
@@ -151,6 +154,11 @@ def parse_declaration_header(stripped: str) -> Optional[Tuple[str, str, Optional
             return (kw, "refreshPolicy", rest[1:].strip())
         return (kw, "refreshPolicy", None)
 
+    if kw == "formatStringDefinition":
+        if rest.startswith("="):
+            return None
+        return (kw, "formatStringDefinition", None)
+
     if rest.startswith("'"):
         end_q = rest.find("'", 1)
         if end_q != -1:
@@ -257,6 +265,8 @@ def parse_tmdl(content: str) -> List[TMDLBlock]:
                 prop_key = first_tok.rstrip(":")
                 if first_tok.endswith(":") and (prop_key in KNOWN_PROPERTIES or prop_key.startswith("PBI_")):
                     ends_expression = True
+                elif first_tok in ("formatStringDefinition", "source") and "=" in stripped:
+                    ends_expression = True
                 elif first_tok in BOOLEAN_FLAGS:
                     ends_expression = True
                 elif first_tok in STRUCTURAL_KEYWORDS or stripped.startswith("///"):
@@ -325,7 +335,7 @@ def parse_tmdl(content: str) -> List[TMDLBlock]:
                     while next_idx < n and lines[next_idx].strip() == "":
                         next_idx += 1
                     if next_idx < n:
-                        next_indent, next_strip = count_indent(lines[next_idx])
+                        next_indent, _ = count_indent(lines[next_idx])
                         if next_indent > indent + 1:
                             state = "INDENT_EXPR_BLOCK"
                             expr_target_block = block
@@ -388,22 +398,27 @@ def parse_tmdl(content: str) -> List[TMDLBlock]:
                 idx += 1
                 continue
 
-            if stripped.startswith("source ="):
-                val = stripped.split("=", 1)[1].strip()
+            if stripped.startswith("source =") or stripped.startswith("formatStringDefinition ="):
+                prop_key, val = stripped.split("=", 1)
+                prop_key = prop_key.strip()
+                val = val.strip()
                 if val.startswith("```"):
-                    state = "BACKTICK_BLOCK"
-                    expr_target_block = current_parent
-                    expr_is_property = True
-                    expr_prop_name = "source"
-                    expr_buffer = [val]
+                    if len(val) > 3 and "```" in val[3:]:
+                        current_parent.properties[prop_key] = clean_multiline_code(val) or ""
+                    else:
+                        state = "BACKTICK_BLOCK"
+                        expr_target_block = current_parent
+                        expr_is_property = True
+                        expr_prop_name = prop_key
+                        expr_buffer = [val]
                 elif val == "":
                     state = "INDENT_EXPR_BLOCK"
                     expr_target_block = current_parent
                     expr_is_property = True
-                    expr_prop_name = "source"
+                    expr_prop_name = prop_key
                     expr_buffer = []
                 else:
-                    current_parent.properties["source"] = val
+                    current_parent.properties[prop_key] = val
                     next_idx = idx + 1
                     while next_idx < n and lines[next_idx].strip() == "":
                         next_idx += 1
@@ -413,7 +428,7 @@ def parse_tmdl(content: str) -> List[TMDLBlock]:
                             state = "INDENT_EXPR_BLOCK"
                             expr_target_block = current_parent
                             expr_is_property = True
-                            expr_prop_name = "source"
+                            expr_prop_name = prop_key
                             expr_buffer = [val]
                 idx += 1
                 continue

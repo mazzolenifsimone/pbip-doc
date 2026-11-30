@@ -18,6 +18,10 @@ class DocSection:
     title: str
     nav_label: Optional[str] = None
     content: str = ""
+    card_css_class: str = ""
+    card_id: Optional[str] = None
+    title_html: Optional[str] = None
+    wrap_card: bool = True
 
 
 DEFAULT_PAGE_HTML_TEMPLATE = """
@@ -79,16 +83,35 @@ def assemble_html_document(
     tpl = template or DEFAULT_PAGE_HTML_TEMPLATE
 
     if not valid_sections:
-        # If no sections, replace placeholders and prune empty tabs container
-        res = tpl
+        if template is None:
+            parts = [
+                p.strip()
+                for chunk in (clean_header, clean_kpis)
+                if chunk
+                for p in chunk.strip().split("\n\n")
+                if p.strip()
+            ]
+            return "\n" + "\n\n".join(parts) + "\n" if parts else ""
+
+        # Custom template provided: replace placeholders and strip empty tabs container without regex
+        res = template
         res = res.replace("{{PAGE_HEADER}}", clean_header)
         res = res.replace("{{PAGE_KPIS}}", clean_kpis)
         res = res.replace("{{PAGE_TAB_RADIOS}}", "")
         res = res.replace("{{PAGE_TAB_STYLES}}", "")
         res = res.replace("{{PAGE_TAB_NAV}}", "")
         res = res.replace("{{PAGE_TAB_PANELS}}", "")
-        import re
-        res = re.sub(r'<div class="page-tabs-container">\s*</div>', '', res)
+        marker = '<div class="page-tabs-container">'
+        while marker in res:
+            start_idx = res.find(marker)
+            end_idx = res.find("</div>", start_idx + len(marker))
+            if end_idx == -1:
+                break
+            between = res[start_idx + len(marker):end_idx]
+            if between.strip() == "":
+                res = res[:start_idx] + res[end_idx + len("</div>"):]
+            else:
+                break
         parts = [p.strip() for p in res.strip().split("\n\n") if p.strip()]
         return "\n" + "\n\n".join(parts) + "\n" if parts else ""
 
@@ -119,7 +142,7 @@ def assemble_html_document(
     nav_block = (
         '      <nav class="page-tab-bar">\n'
         + "\n".join(tab_buttons) + "\n"
-        '      </nav>'
+        + "      </nav>"
     )
 
     res = tpl

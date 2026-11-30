@@ -121,6 +121,104 @@ class TestCodebaseScanner(unittest.TestCase):
         self.assertEqual(len(result.find_table("Customers")), 0)
         self.assertGreater(len(result.find_table("Orders")), 0)
 
+    def test_get_model_dependencies_registers_via_dep_chains(self):
+        """
+        Verifies WorkspaceScanResult.get_model_dependencies() and its nested
+        _register_via_dep helper across upstream_models, tables, and measures.
+        """
+        from pbip_doc.codebase_scanner import DiscoveredModel
+        from pbip_doc.model_schema import (
+            MeasureDefinition,
+            PBIPSemanticModel,
+            TableDefinition,
+            TableRole,
+            TableRoleClassification,
+            UpstreamModelSummary,
+        )
+
+        m_root = DiscoveredModel(
+            name="Root_Model",
+            path=Path("Root_Model.SemanticModel"),
+            rel_path="Root_Model.SemanticModel",
+            raw_name="Root_Model.SemanticModel",
+            model_format="TMDL",
+            model_obj=PBIPSemanticModel(model_name="Root_Model", source_format="TMDL"),
+        )
+        m_hop1 = DiscoveredModel(
+            name="Hop1_Model",
+            path=Path("Hop1_Model.SemanticModel"),
+            rel_path="Hop1_Model.SemanticModel",
+            raw_name="Hop1_Model.SemanticModel",
+            model_format="TMDL",
+            model_obj=PBIPSemanticModel(model_name="Hop1_Model", source_format="TMDL"),
+        )
+        m_hop2 = DiscoveredModel(
+            name="Hop2_Model",
+            path=Path("Hop2_Model.SemanticModel"),
+            rel_path="Hop2_Model.SemanticModel",
+            raw_name="Hop2_Model.SemanticModel",
+            model_format="TMDL",
+            model_obj=PBIPSemanticModel(model_name="Hop2_Model", source_format="TMDL"),
+        )
+        m_leaf = DiscoveredModel(
+            name="Leaf_Model",
+            path=Path("Leaf_Model.SemanticModel"),
+            rel_path="Leaf_Model.SemanticModel",
+            raw_name="Leaf_Model.SemanticModel",
+            model_format="TMDL",
+            model_obj=PBIPSemanticModel(
+                model_name="Leaf_Model",
+                source_format="TMDL",
+                tables=[
+                    TableDefinition(
+                        name="Dim_Store",
+                        role=TableRole.DIMENSION,
+                        classification_reasoning=TableRoleClassification(
+                            role=TableRole.DIMENSION,
+                            confidence_score=1.0,
+                        ),
+                        is_inherited=True,
+                        inherited_model_name="Root_Model",
+                        inherited_via_model="Hop1_Model",
+                    )
+                ],
+                measures=[
+                    MeasureDefinition(
+                        name="Net Sales",
+                        table="Dim_Store",
+                        dax_expression='EXTERNALMEASURE("Net Sales", CURRENCY, "DirectQuery to AS - Hop2_Model")',
+                        is_external_measure=True,
+                        inherited_model_name="Root_Model",
+                        inherited_via_model="Hop1_Model, Hop2_Model",
+                    )
+                ],
+                upstream_models=[
+                    UpstreamModelSummary(
+                        name="Root_Model",
+                        tables=["Dim_Store"],
+                        measures=["Net Sales"],
+                        via_model="Hop1_Model → Hop2_Model",
+                    )
+                ],
+            ),
+        )
+
+        scan = WorkspaceScanResult(
+            root_path=Path("."),
+            models={
+                m_root.artifact_id: m_root,
+                m_hop1.artifact_id: m_hop1,
+                m_hop2.artifact_id: m_hop2,
+                m_leaf.artifact_id: m_leaf,
+            },
+        )
+        deps = scan.get_model_dependencies()
+        leaf_deps = deps[m_leaf.artifact_id]
+        self.assertIn(m_root.artifact_id, leaf_deps)
+        self.assertIn(m_hop1.artifact_id, leaf_deps)
+        self.assertIn(m_hop2.artifact_id, leaf_deps)
+        self.assertNotIn(m_leaf.artifact_id, leaf_deps)
+
 
 if __name__ == "__main__":
     unittest.main()

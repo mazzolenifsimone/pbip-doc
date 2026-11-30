@@ -1,24 +1,38 @@
 """
-Modular Markdown Document Generator for DAX Measures.
-Follows the unified Section-Driven modular architecture.
-Optimized for dual consumption: human readability + AI RAG semantic search.
-100% Python Standard Library.
+Measure Markdown Document Builder.
+
+Owns: MeasureDocBuilder (per-measure Markdown documentation with formatted DAX, lineage, and KPI metadata).
+Inputs: Measure dict, canonical semantic model dict, DocGenConfig, optional RouteManifest.
+Outputs: Modular Markdown document with YAML frontmatter for a single DAX measure.
+Depends on: docgen.config, docgen.link_resolver, docgen.section_engine, docgen.layout_engine, docgen.utils, dax_formatter.
 """
 
-from typing import Dict, Any, List, Optional
-from .config import DocGenConfig
-from .section_engine import DocSection, assemble_markdown_document
-from .layout_engine import render_document_markdown
-from .utils import (
+from typing import Dict, Any, Optional
+from ..config import (
+    DocGenConfig,
+    CANONICAL_MEASURES_SUBDIR,
+)
+from ..link_resolver import LinkResolver
+from ..section_engine import DocSection
+from ..layout_engine import render_document_markdown
+from ..utils import (
+    WS_REL_ROOT_FROM_MEASURE,
     format_yaml_frontmatter,
     sanitize_filename,
-    join_doc_path,
     clean_project_name,
     get_measure_lookup_map,
     get_measure_table_map,
-    resolve_model_index_url,
+    get_table_lookup_map,
+    get_upstream_measure_ref,
+    resolve_remote_table_context,
+    resolve_remote_table_url,
+    resolve_remote_measure_url,
+    resolve_remote_measure_context,
+    resolve_function_metadata,
+    get_known_udf_names,
+    escape_markdown_table_cell,
 )
-from ..dax_formatter import format_dax
+from ...dax_formatter import format_dax
 
 
 class MeasureDocBuilder:
@@ -32,6 +46,7 @@ class MeasureDocBuilder:
         full_model: Dict[str, Any],
         config: Optional[DocGenConfig] = None,
         project_name: Optional[str] = None,
+        route_manifest: Optional[Any] = None,
     ):
         self.measure = measure_data
         self.model = full_model
@@ -41,9 +56,22 @@ class MeasureDocBuilder:
         )
         self.name = measure_data.get("name", "UnnamedMeasure")
         self.table = measure_data.get("table", "Model")
+        self.route_manifest = route_manifest
+        self.link_resolver = LinkResolver.for_entity_builder(
+            self.config,
+            self.route_manifest,
+            "measure",
+            self.name,
+            f"{CANONICAL_MEASURES_SUBDIR}/{sanitize_filename(self.table)}/{sanitize_filename(self.name)}.md",
+            is_html=False,
+            model_data=self.model,
+            project_name=self.project_name,
+            table_name=self.table,
+        )
         self.depth = measure_data.get("calculation_depth", 0)
         self.dax = measure_data.get("dax_expression", "")
         self.format_string = measure_data.get("format_string")
+        self.format_string_definition = measure_data.get("format_string_definition")
         self.description = measure_data.get("description")
         self.direct_deps = measure_data.get("direct_measure_dependencies", [])
         self.all_upstream = measure_data.get("all_upstream_measures", [])
@@ -70,6 +98,8 @@ class MeasureDocBuilder:
         ]
         self.measure_lookup = get_measure_lookup_map(full_model)
         self.measure_table_map = get_measure_table_map(full_model)
+        self.table_lookup = get_table_lookup_map(full_model)
+        self.known_udfs = get_known_udf_names(full_model)
 
     def _is_measure_published(self, target_measure_name: str) -> bool:
         """Checks if a target measure is published as a dedicated markdown file."""
@@ -78,38 +108,42 @@ class MeasureDocBuilder:
             return self.config.is_measure_published(target_m)
         return True
 
-    def _get_measure_link(self, target_measure_name: str) -> str:
+    def _get_measure_link(self, target_measure_name: str) -> Optional[str]:
         """Computes the relative or absolute markdown link to another measure file."""
         target_table = self.measure_table_map.get(target_measure_name, self.table)
-        clean_target_tbl = sanitize_filename(target_table)
-        clean_target_m = sanitize_filename(target_measure_name)
-        if self.config.base_doc_url:
-            meas_sub = self.config.measures_subdir.strip("/\\")
-            if meas_sub:
-                return join_doc_path(self.config.base_doc_url, meas_sub, clean_target_tbl, f"{clean_target_m}.md")
-            return join_doc_path(self.config.base_doc_url, clean_target_tbl, f"{clean_target_m}.md")
-        return f"../{clean_target_tbl}/{clean_target_m}.md"
+        return self.link_resolver.resolve_measure_url(target_table, target_measure_name, model_scoped=True)
+
+    def _format_table_reference_md(self, table_name: str) -> str:
+        """Formats a table reference link from a measure page, including Workspace cross-model resolution."""
+        target_tbl = self.table_lookup.get(table_name)
+        tbl_published = self.config.is_table_published(target_tbl) if target_tbl else True
+        if tbl_published:
+            target_url = self.link_resolver.resolve_table_url(table_name, model_scoped=True)
+            return f"[{table_name}]({target_url})" if target_url else f"`{table_name}`"
+        ext_url = resolve_remote_table_url(
+            target_tbl,
+            table_name,
+            self.model,
+            self.config,
+            WS_REL_ROOT_FROM_MEASURE,
+            ".md",
+            route_manifest=self.route_manifest,
+            from_doc_path=self.link_resolver.current_doc_path,
+        )
+        t_ctx = resolve_remote_table_context(target_tbl, table_name, self.model, route_manifest=self.route_manifest) if target_tbl else None
+        origin_suffix = f" *(Origin: `{t_ctx['remote_table_name']}`)*" if (t_ctx and t_ctx["is_renamed"]) else ""
+        if ext_url:
+            return f"[{table_name}]({ext_url}) *(Inherited Entity)*{origin_suffix}"
+        if target_tbl and target_tbl.get("is_inherited"):
+            return f"`{table_name}` *(Inherited Entity)*{origin_suffix}"
+        return f"`{table_name}`"
 
     def _resolve_host_table_link(self) -> str:
-        clean_tbl = sanitize_filename(self.table)
-        host_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == self.table), None)
-        tbl_published = self.config.is_table_published(host_tbl) if host_tbl else True
-        if tbl_published and self.config.include_markdown_links:
-            if self.config.base_doc_url:
-                tables_sub = self.config.tables_subdir.strip("/\\")
-                target_url = join_doc_path(self.config.base_doc_url, tables_sub, f"{clean_tbl}.md") if tables_sub else join_doc_path(self.config.base_doc_url, f"{clean_tbl}.md")
-            else:
-                target_url = f"../../tables/{clean_tbl}.md"
-            return f"[{self.table}]({target_url})"
-        ext_url = self.config.resolve_external_table_url(host_tbl) if host_tbl else None
-        if ext_url and self.config.include_markdown_links:
-            return f"[{self.table}]({ext_url}) *(Inherited Entity)*"
-        badge = " *(Inherited Entity)*" if (host_tbl and host_tbl.get("is_inherited")) else ""
-        return f"`{self.table}`{badge}"
+        return self._format_table_reference_md(self.table)
 
     def build_markdown(self) -> str:
         """Assembles all enabled modular sections into a pristine Markdown document according to document layout."""
-        frontmatter_str = self._build_frontmatter() if self.config.include_measure_yaml_frontmatter else None
+        frontmatter_str = self._build_frontmatter() if self.config.include_yaml_frontmatter else None
         header_block = self._build_header_block()
 
         registry = {
@@ -125,6 +159,7 @@ class MeasureDocBuilder:
             "details": self._section_tech_specs,
             "tech_specs": self._section_tech_specs,
             "rag": self._section_rag,
+            "rag_context": self._section_rag,
         }
         return render_document_markdown(
             doc_type="measure",
@@ -134,22 +169,6 @@ class MeasureDocBuilder:
             config=self.config,
 
         )
-
-    def _legacy_build_markdown(self) -> str:
-        """Assembles all enabled modular sections into a pristine Markdown document (deterministic section order)."""
-        frontmatter_str = self._build_frontmatter() if self.config.include_measure_yaml_frontmatter else None
-        header_block = self._build_header_block()
-
-        sections = [
-            self._section_description(),
-            self._section_dax(),
-            self._section_referenced_columns(),
-            self._section_upstream(),
-            self._section_downstream(),
-            self._section_tech_specs(),
-            self._section_rag(),
-        ]
-        return assemble_markdown_document(frontmatter_str, header_block, sections)
 
     def _build_frontmatter(self) -> str:
         """Constructs YAML frontmatter for RAG indexing and cataloging."""
@@ -167,8 +186,6 @@ class MeasureDocBuilder:
         else:
             tags.append("composite_measure")
 
-        col_refs_str = [f"{rc.get('table')}[{rc.get('column')}]" for rc in self.referenced_cols]
-
         frontmatter_data = {
             "title": f"Measure: [{self.name}]",
             "pbip_project": self.project_name,
@@ -182,23 +199,20 @@ class MeasureDocBuilder:
             "out_of_scope": self.measure.get("out_of_scope", False),
             "description": self.description,
             "format_string": self.format_string or "Standard",
-            "direct_dependencies": self.direct_deps,
-            "all_upstream_dependencies": self.all_upstream,
-            "referenced_functions": self.referenced_functions,
+            "direct_dependencies_count": len(self.direct_deps),
+            "upstream_dependencies_count": len(self.all_upstream),
+            "referenced_functions_count": len(self.referenced_functions),
             "downstream_measures_count": len(self.downstream),
-            "downstream_measures": self.downstream,
-            "referenced_tables": self.referenced_tables,
-            "referenced_columns": col_refs_str,
+            "referenced_tables_count": len(self.referenced_tables),
+            "referenced_columns_count": len(self.referenced_cols),
             "tags": tags,
         }
         return format_yaml_frontmatter(frontmatter_data)
 
     def _build_header_block(self) -> str:
         table_link = self._resolve_host_table_link()
-        measures_sub = self.config.measures_subdir.strip("/\\")
-        rel_dir = f"{measures_sub}/{sanitize_filename(self.table)}" if measures_sub else sanitize_filename(self.table)
-        model_url = resolve_model_index_url(self.config, self.project_name, rel_dir)
-        model_link = f"[{self.project_name}]({model_url})" if self.config.include_markdown_links else f"`{self.project_name}`"
+        model_url = self.link_resolver.resolve_model_overview_url()
+        model_link = f"[{self.project_name}]({model_url})" if model_url else f"`{self.project_name}`"
         return "\n".join([
             f"# Measure: `[{self.name}]`",
             "",
@@ -218,18 +232,45 @@ class MeasureDocBuilder:
             lines.append("*No description provided.*")
         lines.append("")
 
+        eff_table = self.table
         if self.measure.get("is_inherited") or self.measure.get("is_external_measure"):
-            ext_url = self.config.resolve_external_measure_url(self.measure, self.model.get("tables", []))
-            if ext_url and self.config.include_markdown_links:
-                lines.append(f"> ℹ️ **External Measure**: This measure is declared via `EXTERNALMEASURE(...)` pointing to upstream measure [{self.name}]({ext_url}).")
+            host_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == self.table), None)
+            ctx = resolve_remote_measure_context(
+                self.measure,
+                self.name,
+                self.table,
+                host_tbl,
+                model_data=self.model,
+                config=self.config,
+                route_manifest=self.route_manifest,
+            )
+            eff_table = ctx["remote_table_name"]
+            ext_url = resolve_remote_measure_url(
+                self.measure,
+                self.name,
+                self.table,
+                host_tbl,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_MEASURE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+                remote_context=ctx,
+            )
+            origin_note = f" (Origin: `[{ctx['remote_measure_name']}]`)" if ctx.get("is_renamed") else ""
+            via_model = ctx.get("via_model")
+            via_note = f" *(via `{via_model}`)*" if via_model else ""
+            if ext_url:
+                lines.append(f"> ℹ️ **External Measure**: This measure is declared via `EXTERNALMEASURE(...)` pointing to upstream measure [{self.name}]({ext_url}){via_note}{origin_note}.")
             else:
-                lines.append("> ℹ️ **External Measure**: This measure is declared via `EXTERNALMEASURE(...)` pointing to an upstream semantic model.")
+                lines.append(f"> ℹ️ **External Measure**: This measure is declared via `EXTERNALMEASURE(...)` pointing to an upstream semantic model{via_note}{origin_note}.")
             lines.append("")
 
         if self.depth == 0:
             lines.append(
                 f"The measure **`[{self.name}]`** is a base-level metric that directly aggregates records "
-                f"from the physical table `{self.table}` without intermediate measures."
+                f"from the physical table `{eff_table}` without intermediate measures."
             )
         else:
             lines.append(
@@ -246,14 +287,12 @@ class MeasureDocBuilder:
 
     # 2. DAX
     def _section_dax(self) -> Optional[DocSection]:
-        if not self.config.include_measure_dax_formula:
-            return None
-
         dax_formatted = format_dax(
             self.dax,
             name=self.name,
             entity_type="measure",
             table_name=self.table,
+            known_udfs=self.known_udfs,
         )
         content = "\n".join([
             "## DAX Formula",
@@ -270,9 +309,6 @@ class MeasureDocBuilder:
 
     # 3. Referenced Columns
     def _section_referenced_columns(self) -> Optional[DocSection]:
-        if not self.config.include_measure_referenced_columns:
-            return None
-
         lines = ["## Referenced Physical Columns & Tables"]
 
         if self.referenced_cols:
@@ -281,47 +317,13 @@ class MeasureDocBuilder:
             for rc in self.referenced_cols:
                 tbl = rc.get("table", "")
                 col = rc.get("column", "")
-                clean_tbl = sanitize_filename(tbl)
-                target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
-                tbl_pub = self.config.is_table_published(target_tbl) if target_tbl else True
-                if tbl_pub and self.config.include_markdown_links:
-                    if self.config.base_doc_url:
-                        tables_sub = self.config.tables_subdir.strip("/\\")
-                        t_url = join_doc_path(self.config.base_doc_url, tables_sub, f"{clean_tbl}.md") if tables_sub else join_doc_path(self.config.base_doc_url, f"{clean_tbl}.md")
-                    else:
-                        t_url = f"../../tables/{clean_tbl}.md"
-                    table_link = f"[{tbl}]({t_url})"
-                elif not tbl_pub:
-                    ext_url = self.config.resolve_external_table_url(target_tbl) if target_tbl else None
-                    if ext_url and self.config.include_markdown_links:
-                        table_link = f"[{tbl}]({ext_url}) *(Inherited Entity)*"
-                    else:
-                        table_link = f"`{tbl}` *(Inherited Entity)*" if (target_tbl and target_tbl.get("is_inherited")) else f"`{tbl}`"
-                else:
-                    table_link = f"`{tbl}`"
+                table_link = self._format_table_reference_md(tbl)
                 lines.append(f"- Table {table_link} ➔ Column `{col}`")
         elif self.referenced_tables:
             lines.append("The DAX formula references the following tables:")
             lines.append("")
             for tbl in self.referenced_tables:
-                clean_tbl = sanitize_filename(tbl)
-                target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
-                tbl_pub = self.config.is_table_published(target_tbl) if target_tbl else True
-                if tbl_pub and self.config.include_markdown_links:
-                    if self.config.base_doc_url:
-                        tables_sub = self.config.tables_subdir.strip("/\\")
-                        t_url = join_doc_path(self.config.base_doc_url, tables_sub, f"{clean_tbl}.md") if tables_sub else join_doc_path(self.config.base_doc_url, f"{clean_tbl}.md")
-                    else:
-                        t_url = f"../../tables/{clean_tbl}.md"
-                    table_link = f"[{tbl}]({t_url})"
-                elif not tbl_pub:
-                    ext_url = self.config.resolve_external_table_url(target_tbl) if target_tbl else None
-                    if ext_url and self.config.include_markdown_links:
-                        table_link = f"[{tbl}]({ext_url}) *(Inherited Entity)*"
-                    else:
-                        table_link = f"`{tbl}` *(Inherited Entity)*" if (target_tbl and target_tbl.get("is_inherited")) else f"`{tbl}`"
-                else:
-                    table_link = f"`{tbl}`"
+                table_link = self._format_table_reference_md(tbl)
                 lines.append(f"- Table {table_link}")
         else:
             lines.append("- *No physical or calculated columns directly referenced.*")
@@ -333,11 +335,72 @@ class MeasureDocBuilder:
             content="\n".join(lines),
         )
 
+    def _format_upstream_measure_md(self, dep_name: str) -> str:
+        """Formats a single upstream measure reference in Markdown, reading pre-computed provenance (DEV-067)."""
+        ref = get_upstream_measure_ref(
+            self.measure,
+            dep_name,
+            self.model,
+            measure_lookup=self.measure_lookup,
+            table_lookup=self.table_lookup,
+        )
+        if not ref.get("is_known"):
+            return f"`[{dep_name}]`"
+
+        dep_m = self.measure_lookup.get(dep_name)
+        local_target_tbl = ref.get("table") or self.measure_table_map.get(dep_name) or ""
+        target_tbl_obj = self.table_lookup.get(local_target_tbl) if local_target_tbl else None
+        is_remote = bool(ref.get("is_remote"))
+
+        if (not self.config.include_inherited_entities and is_remote) or (not self._is_measure_published(dep_name) and is_remote):
+            ctx = resolve_remote_measure_context(
+                dep_m,
+                dep_name,
+                local_target_tbl,
+                target_tbl_obj,
+                model_data=self.model,
+                config=self.config,
+                route_manifest=self.route_manifest,
+            )
+            inh_model = ctx["inherited_model_name"]
+            model_url = self.link_resolver.resolve_model_overview_url(inh_model) if inh_model else None
+            if model_url:
+                model_suffix = f" - Model: [**{inh_model}**]({model_url})"
+            elif inh_model:
+                model_suffix = f" - Model: `{inh_model}`"
+            else:
+                model_suffix = ""
+            ext_url = resolve_remote_measure_url(
+                dep_m,
+                dep_name,
+                local_target_tbl,
+                target_tbl_obj,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_MEASURE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+                remote_context=ctx,
+            )
+            origin_suffix = f" *(Origin: `[{ctx['remote_measure_name']}]`)*" if ctx.get("is_renamed") else ""
+            via_model = ctx.get("via_model")
+            via_suffix = f" *(via `{via_model}`)*" if via_model else ""
+            if ext_url:
+                return f"[{dep_name}]({ext_url}) *(External Measure{model_suffix})*{via_suffix}{origin_suffix}"
+            return f"`[{dep_name}]` *(External Measure{model_suffix})*{via_suffix}{origin_suffix}"
+
+        if self._is_measure_published(dep_name):
+            meas_link = (
+                self.link_resolver.resolve_measure_url(local_target_tbl, dep_name, model_scoped=True)
+                if local_target_tbl
+                else None
+            )
+            return f"[{dep_name}]({meas_link})" if meas_link else f"`[{dep_name}]`"
+        return f"`[{dep_name}]`"
+
     # 4. Upstream Dependency
     def _section_upstream(self) -> Optional[DocSection]:
-        if not self.config.include_measure_upstream_deps:
-            return None
-
         lines = ["## Upstream Calculation Tree (Direct and Transitive Dependencies)"]
 
         if not self.direct_deps:
@@ -347,49 +410,29 @@ class MeasureDocBuilder:
         else:
             lines.append("### Directly Referenced Measures:")
             for dep in self.direct_deps:
-                dep_m = self.measure_lookup.get(dep)
-                if self._is_measure_published(dep) and self.config.include_markdown_links:
-                    meas_link = self._get_measure_link(dep)
-                    link = f"[{dep}]({meas_link})"
-                else:
-                    ext_url = self.config.resolve_external_measure_url(dep_m, self.model.get("tables", [])) if dep_m else None
-                    if ext_url and self.config.include_markdown_links:
-                        link = f"[{dep}]({ext_url}) *(External Measure)*"
-                    else:
-                        badge = " *(External Measure)*" if (dep_m and (dep_m.get("is_inherited") or dep_m.get("is_external_measure"))) else ""
-                        link = f"`[{dep}]`{badge}"
-                lines.append(f"- {link}")
+                lines.append(f"- {self._format_upstream_measure_md(dep)}")
 
             if len(self.all_upstream) > len(self.direct_deps):
                 lines.append("")
                 lines.append("### Full Transitive Closure (All recursively upstream measures):")
                 for u in self.all_upstream:
-                    u_m = self.measure_lookup.get(u)
-                    if self._is_measure_published(u) and self.config.include_markdown_links:
-                        meas_link = self._get_measure_link(u)
-                        link = f"[{u}]({meas_link})"
-                    else:
-                        ext_url = self.config.resolve_external_measure_url(u_m, self.model.get("tables", [])) if u_m else None
-                        if ext_url and self.config.include_markdown_links:
-                            link = f"[{u}]({ext_url}) *(External Measure)*"
-                        else:
-                            badge = " *(External Measure)*" if (u_m and (u_m.get("is_inherited") or u_m.get("is_external_measure"))) else ""
-                            link = f"`[{u}]`{badge}"
-                    lines.append(f"- {link}")
+                    lines.append(f"- {self._format_upstream_measure_md(u)}")
 
         if self.referenced_functions:
             lines.append("")
             lines.append("### Referenced User-Defined Functions (UDFs):")
             lines.append("This measure invokes the following custom model functions defined in `functions.tmdl`:")
+            lines.append("")
+            lines.append("| Function | Parameters | Return Type | Data Model |")
+            lines.append("| :--- | :--- | :--- | :--- |")
             for fn_name in self.referenced_functions:
-                sanitized_fn = sanitize_filename(fn_name)
-                if self.config.base_doc_url:
-                    functions_sub = self.config.functions_subdir.strip("/\\")
-                    fn_url = join_doc_path(self.config.base_doc_url, functions_sub, f"{sanitized_fn}.md") if functions_sub else join_doc_path(self.config.base_doc_url, f"{sanitized_fn}.md")
-                else:
-                    fn_url = f"../../functions/{sanitized_fn}.md"
-                fn_link = f"[`{fn_name}`]({fn_url})" if self.config.include_markdown_links else f"`{fn_name}`"
-                lines.append(f"- {fn_link}")
+                fn_meta = resolve_function_metadata(self.model, fn_name, fallback_model_name=self.project_name)
+                fn_url = self.link_resolver.resolve_function_url(fn_name, model_scoped=True)
+                fn_link = f"[{fn_name}]({fn_url})" if fn_url else f"`{fn_name}`"
+                sig_esc = escape_markdown_table_cell(fn_meta["parameters_signature"])
+                ret_esc = escape_markdown_table_cell(fn_meta["return_type"])
+                mod_esc = escape_markdown_table_cell(fn_meta["model_name"])
+                lines.append(f"| {fn_link} | {sig_esc} | {ret_esc} | {mod_esc} |")
 
         total_upstream = len(self.direct_deps) + len(self.referenced_functions)
         return DocSection(
@@ -401,9 +444,6 @@ class MeasureDocBuilder:
 
     # 5. Downstream Dependency
     def _section_downstream(self) -> Optional[DocSection]:
-        if not self.config.include_measure_downstream_impact:
-            return None
-
         lines = [
             "## Downstream Impact Analysis (Where Used)",
             "",
@@ -421,7 +461,7 @@ class MeasureDocBuilder:
             lines.append("")
             for child in sorted(self.downstream):
                 child_link = self._get_measure_link(child)
-                link = f"[{child}]({child_link})" if self.config.include_markdown_links else f"`[{child}]`"
+                link = f"[{child}]({child_link})" if child_link else f"`[{child}]`"
                 lines.append(f"- {link}")
 
         return DocSection(
@@ -459,9 +499,14 @@ class MeasureDocBuilder:
             f"| **DAG Hierarchy** | `{depth_label}` |",
             f"| **Display Folder** | `{disp_folder}` |",
             f"| **Format String** | {fmt_str} |",
+        ]
+        if self.format_string_definition:
+            clean_fmt_def = escape_markdown_table_cell(" ".join(str(self.format_string_definition).split()))
+            lines.append(f"| **Dynamic Format String** | `{clean_fmt_def}` |")
+        lines.extend([
             f"| **Hidden in View Mode** | `{hidden_str}` |",
             f"| **External Bound (Composite)** | `{ext_str}` |",
-        ]
+        ])
         return DocSection(
             section_id="tab-tech",
             title="Technical Specifications",
@@ -471,9 +516,6 @@ class MeasureDocBuilder:
 
     # 7. Semantic Context for AI & RAG (always after Technical Specifications)
     def _section_rag(self) -> Optional[DocSection]:
-        if not self.config.include_measure_rag_hints:
-            return None
-
         lines = [
             "## Semantic Context for AI & RAG",
             "",

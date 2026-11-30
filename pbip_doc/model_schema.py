@@ -6,8 +6,94 @@ Fully serializable with Python standard library.
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 import re
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
 from .m_table_parser import parse_m_inline_table
+
+
+RE_EXTERNALMEASURE = re.compile(
+    r'EXTERNALMEASURE\s*\(\s*(?P<q1>[\'"])(?P<mname>.*?)(?P=q1)\s*(?:,\s*[^,]+(?:\s*,\s*(?P<q2>[\'"])(?P<sname>.*?)(?P=q2))?)?',
+    re.IGNORECASE,
+)
+
+RE_DIRECTQUERY_AS_SOURCE = re.compile(
+    r'^(?:DirectQuery\s+to\s+AS\s*-\s*)(.+)$',
+    re.IGNORECASE,
+)
+
+PBI_ENDPOINT_MARKERS = ("powerbi://", "api.powerbi.com", "pbiazure://")
+
+FABRIC_DIRECTLAKE_ENDPOINT_MARKERS = (
+    "onelake.dfs.fabric.microsoft.com",
+    "onelake.blob.fabric.microsoft.com",
+    ".datawarehouse.fabric.microsoft.com",
+    ".lakehouse.fabric.microsoft.com",
+)
+
+FABRIC_DIRECTLAKE_SOURCE_TYPES = (
+    "FABRIC_LAKEHOUSE",
+    "FABRIC_WAREHOUSE",
+    "AZURE_DATA_LAKE",
+    "AZURE_DATALAKE",
+    "ONELAKE",
+    "LAKEHOUSE",
+)
+
+STORAGE_MODE_DISPLAY_MAP = {
+    "import": "Import",
+    "directQuery": "DirectQuery",
+    "dual": "Dual",
+    "directLake": "DirectLake",
+    "calculated": "Calculated",
+    "calculationGroup": "CalculationGroup",
+    "default": "Default",
+    "push": "Push",
+}
+
+
+def normalize_lineage_tag(tag: Optional[str]) -> Optional[str]:
+    """Normalizes a VertiPaq lineageTag / sourceLineageTag GUID for case-insensitive matching."""
+    if not tag:
+        return None
+    cleaned = str(tag).strip().strip("'\"").lower()
+    return cleaned if cleaned else None
+
+
+def extract_external_measure_metadata(
+    dax_expression: Optional[str],
+    default_measure_name: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extracts (remote_measure_name, dax_source) from a DAX EXTERNALMEASURE(...) expression.
+    Falls back to default_measure_name when the measure name cannot be parsed.
+    """
+    if not dax_expression:
+        return (default_measure_name, None)
+    ext_match = RE_EXTERNALMEASURE.search(dax_expression)
+    if not ext_match:
+        return (default_measure_name, None)
+    raw_mname = ext_match.group("mname")
+    raw_sname = ext_match.group("sname")
+    remote_m_name = raw_mname.strip() if (raw_mname and raw_mname.strip()) else default_measure_name
+    dax_source = raw_sname.strip() if (raw_sname and raw_sname.strip()) else None
+    return (remote_m_name, dax_source)
+
+
+def extract_inherited_model_from_source(source_expr: Optional[str]) -> Optional[str]:
+    """
+    Extracts the upstream semantic model name from an expression source string
+    (e.g. 'DirectQuery to AS - <Model>'), excluding the generic 'DatabaseQuery' placeholder.
+    """
+    if not source_expr:
+        return None
+    s_clean = str(source_expr).strip().strip("'\"")
+    if not s_clean:
+        return None
+    dq_m = RE_DIRECTQUERY_AS_SOURCE.search(s_clean)
+    if dq_m:
+        return dq_m.group(1).strip().strip("'\"")
+    if s_clean != "DatabaseQuery":
+        return s_clean
+    return None
 
 
 def _prop(obj: Any, key: str, default: Any = None) -> Any:
@@ -26,6 +112,9 @@ class TableRole(str, Enum):
     PARAMETER_UTILITY = "PARAMETER_UTILITY"
     UNKNOWN = "UNKNOWN"
 
+    def __str__(self) -> str:
+        return str(self.value)
+
 
 class Cardinality(str, Enum):
     ONE_TO_MANY = "1:N"
@@ -33,10 +122,16 @@ class Cardinality(str, Enum):
     ONE_TO_ONE = "1:1"
     MANY_TO_MANY = "N:N"
 
+    def __str__(self) -> str:
+        return str(self.value)
+
 
 class CrossFilterDirection(str, Enum):
     SINGLE = "Single"
     BOTH = "Both"
+
+    def __str__(self) -> str:
+        return str(self.value)
 
 
 @dataclass
@@ -49,6 +144,7 @@ class UpstreamModelSummary:
     measures: List[str] = field(default_factory=list)
     is_in_workspace: bool = False
     target_model_slug: Optional[str] = None
+    via_model: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -75,17 +171,7 @@ def compute_upstream_models(
             continue
         m_name = _prop(t, "inherited_model_name", None)
         if not m_name:
-            src_expr = _prop(t, "inherited_expression_source", None)
-            if src_expr:
-                dq_match = re.search(
-                    r'^(?:DirectQuery\s+to\s+AS\s*-\s*)(.+)$',
-                    str(src_expr).strip().strip("'\""),
-                    re.IGNORECASE,
-                )
-                if dq_match:
-                    m_name = dq_match.group(1).strip().strip("'\"")
-                elif str(src_expr).strip().strip("'\"") != "DatabaseQuery":
-                    m_name = str(src_expr).strip().strip("'\"")
+            m_name = extract_inherited_model_from_source(_prop(t, "inherited_expression_source", None))
         if not m_name:
             m_name = "Remote Semantic Model"
 
@@ -94,6 +180,7 @@ def compute_upstream_models(
             table_to_model[t_name] = m_name
 
         t_slug = _prop(t, "target_model_slug", None)
+        t_via = _prop(t, "inherited_via_model", None)
         if m_name not in models_dict:
             models_dict[m_name] = {
                 "name": m_name,
@@ -101,11 +188,14 @@ def compute_upstream_models(
                 "measures": set(),
                 "mode": "DirectQuery",
                 "target_model_slug": t_slug,
+                "via_models": set(),
             }
         if t_name:
             models_dict[m_name]["tables"].add(t_name)
         if not models_dict[m_name].get("target_model_slug") and t_slug:
             models_dict[m_name]["target_model_slug"] = t_slug
+        if t_via and str(t_via).strip() and str(t_via).strip() != m_name:
+            models_dict[m_name]["via_models"].add(str(t_via).strip())
 
     single_known_model = next(iter(models_dict.keys())) if len(models_dict) == 1 else None
 
@@ -120,6 +210,7 @@ def compute_upstream_models(
             or "Remote Semantic Model"
         )
         m_slug = _prop(m, "target_model_slug", None)
+        m_via = _prop(m, "inherited_via_model", None)
         if m_name not in models_dict:
             models_dict[m_name] = {
                 "name": m_name,
@@ -127,16 +218,21 @@ def compute_upstream_models(
                 "measures": set(),
                 "mode": "DirectQuery",
                 "target_model_slug": m_slug,
+                "via_models": set(),
             }
         models_dict[m_name]["measures"].add(_prop(m, "name") or "Measure")
         if not models_dict[m_name].get("target_model_slug") and m_slug:
             models_dict[m_name]["target_model_slug"] = m_slug
+        if m_via and str(m_via).strip() and str(m_via).strip() != m_name:
+            models_dict[m_name]["via_models"].add(str(m_via).strip())
 
     summaries: List[UpstreamModelSummary] = []
     for name, data in models_dict.items():
         t_sorted = sorted(data["tables"])
         m_sorted = sorted(data["measures"])
         slug = data.get("target_model_slug")
+        via_sorted = sorted(data["via_models"])
+        via_model = ", ".join(via_sorted) if via_sorted else None
         summaries.append(
             UpstreamModelSummary(
                 name=name,
@@ -147,6 +243,7 @@ def compute_upstream_models(
                 measures=m_sorted,
                 is_in_workspace=bool(slug),
                 target_model_slug=slug,
+                via_model=via_model,
             )
         )
     return summaries
@@ -165,9 +262,13 @@ class PowerQuerySource:
     raw_snippet: Optional[str] = None
     is_remote_model: bool = False
     is_in_workspace: bool = False
+    target_model_name: Optional[str] = None
     target_model_slug: Optional[str] = None
     parameter_query_name: Optional[str] = None
     parameter_value: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -347,6 +448,7 @@ class FunctionDefinition:
     description: Optional[str] = None
     is_hidden: bool = False
     lineage_tag: Optional[str] = None
+    model_name: Optional[str] = None
     
     # Dependencies
     referenced_functions: List[str] = field(default_factory=list)  # Other UDFs called by this UDF
@@ -357,6 +459,48 @@ class FunctionDefinition:
 
     def __post_init__(self):
         self.return_type = (self.return_type or "").strip() or "Variant"
+        if not (self.parameters_signature or "").strip():
+            if self.parameters:
+                param_strs = []
+                for p in self.parameters:
+                    p_name = p.get("name", "") if isinstance(p, dict) else getattr(p, "name", "")
+                    p_type = p.get("data_type") if isinstance(p, dict) else getattr(p, "data_type", None)
+                    p_def = p.get("default_value") if isinstance(p, dict) else getattr(p, "default_value", None)
+                    s = str(p_name)
+                    if p_type:
+                        s += f": {p_type}"
+                    if p_def is not None:
+                        s += f" = {p_def}"
+                    param_strs.append(s)
+                self.parameters_signature = f"({', '.join(param_strs)})"
+            else:
+                self.parameters_signature = "()"
+
+
+@dataclass
+class CalculationItemDefinition:
+    name: str
+    expression: str = ""
+    ordinal: Optional[int] = None
+    format_string_definition: Optional[str] = None
+    description: Optional[str] = None
+
+
+@dataclass
+class HierarchyLevelDefinition:
+    name: str
+    column: str = ""
+    ordinal: Optional[int] = None
+    description: Optional[str] = None
+
+
+@dataclass
+class HierarchyDefinition:
+    name: str
+    levels: List[HierarchyLevelDefinition] = field(default_factory=list)
+    is_hidden: bool = False
+    description: Optional[str] = None
+    display_folder: Optional[str] = None
 
 
 @dataclass
@@ -371,6 +515,8 @@ class ColumnDefinition:
     description: Optional[str] = None
     expression: Optional[str] = None  # DAX formula if calculated
     display_folder: Optional[str] = None
+    sort_by_column: Optional[str] = None
+    summarize_by: Optional[str] = None
 
     # Power Query & Source Lineage
     source_column: Optional[str] = None
@@ -379,6 +525,10 @@ class ColumnDefinition:
     m_step_name: Optional[str] = None
     m_operation: Optional[str] = None
     m_source_table: Optional[str] = None
+
+    # VertiPaq Identity Lineage
+    lineage_tag: Optional[str] = None
+    source_lineage_tag: Optional[str] = None
 
 
 @dataclass
@@ -431,6 +581,22 @@ class IncrementalRefreshPolicy:
 
 
 @dataclass
+class PartitionDefinition:
+    name: str
+    mode: str = "import"  # "import", "directQuery", "dual", "directLake", "calculated", "calculationGroup", "default"
+    source_type: str = "m"  # "m", "entity", "calculated", "calculationGroup", "policyRange", "query"
+    m_expression: Optional[str] = None
+    dax_expression: Optional[str] = None
+    entity_name: Optional[str] = None
+    schema_name: Optional[str] = None
+    expression_source: Optional[str] = None
+    state: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class TableDefinition:
     name: str
     role: TableRole
@@ -439,7 +605,9 @@ class TableDefinition:
     is_hidden: bool = False
     description: Optional[str] = None
     data_category: Optional[str] = None
-    source_type: str = "PowerQuery"  # "PowerQuery", "CalculatedTable", "CalculationGroup", "InheritedEntity"
+    source_type: str = "PowerQuery"  # "PowerQuery", "CalculatedTable", "CalculationGroup", "InheritedEntity", "DirectLake"
+    storage_mode: str = "Import"  # "Import", "DirectQuery", "Dual", "DirectLake", "Hybrid (...)", "Calculated", "CalculationGroup"
+    partitions: List[PartitionDefinition] = field(default_factory=list)
     expression: Optional[str] = None  # DAX table expression if calculated (partition = calculated)
     
     # DAX Lineage / Dependencies (for CalculatedTable)
@@ -468,8 +636,18 @@ class TableDefinition:
     inherited_entity_name: Optional[str] = None
     inherited_expression_source: Optional[str] = None
     inherited_model_name: Optional[str] = None
+    inherited_via_model: Optional[str] = None
     target_model_slug: Optional[str] = None
     out_of_scope: bool = False
+
+    # VertiPaq Identity Lineage
+    lineage_tag: Optional[str] = None
+    source_lineage_tag: Optional[str] = None
+
+    # Calculation Group & Hierarchies
+    calculation_items: List[CalculationItemDefinition] = field(default_factory=list)
+    calculation_group_precedence: Optional[int] = None
+    hierarchies: List[HierarchyDefinition] = field(default_factory=list)
 
 
 @dataclass
@@ -478,6 +656,7 @@ class MeasureDefinition:
     table: str
     dax_expression: str
     format_string: Optional[str] = None
+    format_string_definition: Optional[str] = None
     description: Optional[str] = None
     is_hidden: bool = False
     display_folder: Optional[str] = None
@@ -490,13 +669,20 @@ class MeasureDefinition:
     referenced_columns: List[Dict[str, str]] = field(default_factory=list)  # [{"table": "FactSales", "column": "Amount"}]
     referenced_tables: List[str] = field(default_factory=list)
     downstream_measures: List[str] = field(default_factory=list)  # Measures that call this measure
+    upstream_measure_refs: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # Pre-computed provenance per upstream measure (DEV-067)
 
     # Inherited Measure / Composite model flags
     is_inherited: bool = False
     is_external_measure: bool = False
     inherited_model_name: Optional[str] = None
+    inherited_via_model: Optional[str] = None
+    inherited_measure_name: Optional[str] = None
     target_model_slug: Optional[str] = None
     out_of_scope: bool = False
+
+    # VertiPaq Identity Lineage
+    lineage_tag: Optional[str] = None
+    source_lineage_tag: Optional[str] = None
 
 
 @dataclass
@@ -513,11 +699,31 @@ class StarSchemaTopology:
 
 
 @dataclass
+class PerspectiveDefinition:
+    name: str
+    tables: List[str] = field(default_factory=list)
+    tables_count: int = 0
+    columns_count: int = 0
+    measures_count: int = 0
+    hierarchies_count: int = 0
+    description: Optional[str] = None
+
+
+@dataclass
+class CultureDefinition:
+    name: str
+    translations_count: int = 0
+
+
+@dataclass
 class PBIPSemanticModel:
     model_name: str
     source_format: str  # "TMDL" or "BIM"
     compatibility_level: Optional[int] = None
     culture: Optional[str] = "en-US"
+    default_power_bi_data_source_version: Optional[str] = None
+    discourage_implicit_measures: Optional[bool] = None
+    source_query_culture: Optional[str] = None
     created_timestamp: Optional[str] = None
     
     # Main model elements
@@ -525,6 +731,8 @@ class PBIPSemanticModel:
     relationships: List[RelationshipDefinition] = field(default_factory=list)
     measures: List[MeasureDefinition] = field(default_factory=list)
     functions: List[FunctionDefinition] = field(default_factory=list)
+    perspectives: List[PerspectiveDefinition] = field(default_factory=list)
+    cultures: List[CultureDefinition] = field(default_factory=list)
     
     # Power Query Lineage resolution
     shared_queries: List[PowerQueryLineageNode] = field(default_factory=list)
@@ -623,13 +831,20 @@ class PBIPSemanticModel:
                 dt for dt in node.downstream_tables if dt not in excluded_names
             ]
 
-        # 7. Update upstream_models summary
+        # 7. Update upstream_models summary and pre-computed upstream_measure_refs
+        from .measure_analyzer import compute_upstream_measure_refs
+        compute_upstream_measure_refs(self.tables, self.measures)
         if self.upstream_models:
-            prev_meta = {u.name: (u.is_in_workspace, u.target_model_slug, u.mode) for u in self.upstream_models}
+            prev_meta = {u.name: (u.is_in_workspace, u.target_model_slug, u.mode, u.via_model) for u in self.upstream_models}
             new_up = compute_upstream_models(self.tables, self.measures)
             for u in new_up:
                 if u.name in prev_meta:
-                    u.is_in_workspace, u.target_model_slug, u.mode = prev_meta[u.name]
+                    prev_in_ws, prev_slug, prev_mode, prev_via = prev_meta[u.name]
+                    u.is_in_workspace = prev_in_ws
+                    u.target_model_slug = prev_slug
+                    u.mode = prev_mode
+                    if not u.via_model and prev_via:
+                        u.via_model = prev_via
             self.upstream_models = new_up
 
     def to_dict(self) -> Dict[str, Any]:

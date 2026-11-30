@@ -10,6 +10,8 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .utils import (
+    build_disambiguated_slug_map,
+    resolve_manifest_entity_slug,
     sanitize_filename,
     get_model_upstream_summaries,
     is_table_remote,
@@ -18,8 +20,8 @@ from .utils import (
 from .relationship_config import (
     ROLE_CONFIG,
     normalize_role_key,
-    get_table_role_short,
-    get_table_role_badge_class,
+    get_table_role_short as get_table_role_short,
+    get_table_role_badge_class as get_table_role_badge_class,
 )
 
 
@@ -36,6 +38,15 @@ def _get_entity_prop(obj: Any, prop: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(prop, default)
     return default
+
+
+def _resolve_svg_theme_class(theme_mode: Optional[str]) -> str:
+    """Maps an optional theme_mode ('light' | 'dark' | None) to its forced SVG CSS class."""
+    if theme_mode == "light":
+        return "theme-force-light"
+    if theme_mode == "dark":
+        return "theme-force-dark"
+    return ""
 
 
 # ==============================================================================
@@ -127,6 +138,38 @@ class RelationshipSvgGenerator:
             elif t_name not in connected_tables and len(self.tables) > 1:
                 util.append(t_name)
         return sorted(util)
+
+    def get_global_diagram_table_count(self) -> int:
+        """
+        Returns the count of tables that would be rendered in the global model diagram
+        (scope='model'), excluding utility tables and config-excluded tables.
+        """
+        util_tables = set(self.get_utility_tables())
+        active_tables: Set[str] = set()
+        for r in self.relationships:
+            from_t = _get_entity_prop(r, "from_table")
+            to_t = _get_entity_prop(r, "to_table")
+            for tbl_name in (from_t, to_t):
+                if not tbl_name:
+                    continue
+                if tbl_name in util_tables:
+                    continue
+                if self.config is not None and self.config.is_table_excluded(tbl_name):
+                    continue
+                active_tables.add(tbl_name)
+        return len(active_tables)
+
+    def should_omit_global_diagram(self) -> bool:
+        """
+        Single Source of Truth for omitting the global 'Full Galaxy / Model Overview' SVG
+        when the model exceeds the configured max_global_diagram_tables threshold.
+        """
+        if self.config is None:
+            return False
+        threshold = getattr(self.config, "max_global_diagram_tables", 40)
+        if threshold is None or threshold < 0:
+            return False
+        return self.get_global_diagram_table_count() > threshold
 
     @staticmethod
     def _render_semantic_model_icon(x: float, y: float, size: float = 20) -> str:
@@ -481,7 +524,10 @@ class RelationshipSvgGenerator:
                     relationships = []
                     active_tables = {target_table}
                 else:
-                    return self._generate_empty_svg(f"No active table relationships connected to Fact table '{target_table}'.")
+                    return self._generate_empty_svg(
+                        f"No active table relationships connected to Fact table '{target_table}'.",
+                        theme_mode=theme_mode,
+                    )
             clean_slug = sanitize_filename(target_table).lower().replace("_", "-")
             prefix = svg_id_prefix or f"star-{clean_slug}"
 
@@ -494,7 +540,10 @@ class RelationshipSvgGenerator:
             active_tables = cluster.get("tables", set())
             focal_table = target_table
             if not columns or not relationships:
-                return self._generate_empty_svg(f"No direct relationships connected to table '{target_table}'.")
+                return self._generate_empty_svg(
+                    f"No direct relationships connected to table '{target_table}'.",
+                    theme_mode=theme_mode,
+                )
             prefix = svg_id_prefix
 
         else:  # scope == "model"
@@ -519,7 +568,10 @@ class RelationshipSvgGenerator:
                         focal_table=target_table,
                         interactive=interactive,
                     )
-                return self._generate_empty_svg("No active table relationships defined in semantic model.")
+                return self._generate_empty_svg(
+                    "No active table relationships defined in semantic model.",
+                    theme_mode=theme_mode,
+                )
 
             columns = self._partition_into_columns(active_tables, self.relationships)
             relationships = self.relationships
@@ -954,11 +1006,7 @@ class RelationshipSvgGenerator:
         legend_height = 56
         svg_height = max_height + legend_height + 24
 
-        theme_class = ""
-        if theme_mode == "light":
-            theme_class = "theme-force-light"
-        elif theme_mode == "dark":
-            theme_class = "theme-force-dark"
+        theme_class = _resolve_svg_theme_class(theme_mode)
 
         if not interactive:
             dynamic_css_rules = []
@@ -1118,7 +1166,12 @@ class RelationshipSvgGenerator:
             svg_id_prefix=svg_id_prefix,
         )
 
-    def build_diagram_assets(self, diagrams_subdir: str = "diagrams") -> Dict[str, str]:
+    def build_diagram_assets(
+        self,
+        diagrams_subdir: str = "diagrams",
+        route_manifest: Optional[Any] = None,
+        preferred_model: Optional[str] = None,
+    ) -> Dict[str, str]:
         """
         Generates standalone SVG relationship diagrams for the model and all interrelated tables.
         Returns a dictionary mapping relative asset path (e.g. 'diagrams/model_relationships.svg')
@@ -1127,8 +1180,12 @@ class RelationshipSvgGenerator:
         assets: Dict[str, str] = {}
         diag_sub = diagrams_subdir.strip("/\\")
 
-        # 1. Model Overview Diagram
-        model_svg = self.generate_model_svg(interactive=False)
+        # 1. Model Overview Diagram (omitted when exceeding max_global_diagram_tables threshold)
+        if not self.should_omit_global_diagram():
+            model_svg = self.generate_model_svg(interactive=False)
+            if model_svg:
+                model_path = f"{diag_sub}/model_relationships.svg" if diag_sub else "model_relationships.svg"
+                assets[model_path] = model_svg
 
         # Utility Diagram
         util_tables = self.get_utility_tables()
@@ -1137,9 +1194,6 @@ class RelationshipSvgGenerator:
             if util_svg:
                 util_path = f"{diag_sub}/utility_relationships.svg" if diag_sub else "utility_relationships.svg"
                 assets[util_path] = util_svg
-        if model_svg:
-            model_path = f"{diag_sub}/model_relationships.svg" if diag_sub else "model_relationships.svg"
-            assets[model_path] = model_svg
 
         # 2. 1-Hop Focal Diagrams for every interrelated table
         related_tables: Set[str] = set()
@@ -1155,10 +1209,21 @@ class RelationshipSvgGenerator:
             if f_name:
                 related_tables.add(f_name)
 
-        for tbl_name in sorted(related_tables):
+        sorted_related = sorted(related_tables)
+        fallback_slug_map = build_disambiguated_slug_map(sorted_related)
+        for tbl_name in sorted_related:
             table_svg = self.generate_table_svg(tbl_name, interactive=False)
             if table_svg:
-                clean_name = sanitize_filename(tbl_name)
+                clean_name = (
+                    resolve_manifest_entity_slug(
+                        route_manifest,
+                        "table",
+                        tbl_name,
+                        preferred_model=preferred_model,
+                    )
+                    or fallback_slug_map.get(tbl_name)
+                    or sanitize_filename(tbl_name)
+                )
                 table_path = f"{diag_sub}/{clean_name}_relationships.svg" if diag_sub else f"{clean_name}_relationships.svg"
                 assets[table_path] = table_svg
 
@@ -1365,11 +1430,7 @@ class RelationshipSvgGenerator:
 
         canvas_id = f"canvas-{svg_id_prefix}" if svg_id_prefix else "canvas"
         canvas_tabindex = ' tabindex="0"' if interactive else ""
-        theme_class = ""
-        if theme_mode == "light":
-            theme_class = "theme-force-light"
-        elif theme_mode == "dark":
-            theme_class = "theme-force-dark"
+        theme_class = _resolve_svg_theme_class(theme_mode)
 
         cards_svg = []
         max_y = start_y
@@ -1474,6 +1535,7 @@ class RelationshipSvgGenerator:
   </g>"""
 
         svg_height = y_legend + 36 + 24
+        cards_svg_html = "".join(cards_svg)
 
         return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_width} {svg_height}" width="{svg_width}" height="{svg_height}" style="max-width: 100%; height: auto;" class="model-relationship-diagram {theme_class}">
 {self._generate_defs_and_styles(svg_id_prefix=svg_id_prefix, interactive=interactive)}
@@ -1487,15 +1549,56 @@ class RelationshipSvgGenerator:
 
   <!-- Utility Cards Grid -->
   <g class="relationship-tables">
-    {"".join(cards_svg)}
+    {cards_svg_html}
   </g>
 {utility_legend_svg}
 </svg>"""
 
-    def _generate_empty_svg(self, message: str) -> str:
-        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 120" width="600" height="120" style="max-width: 100%; height: auto;">
-  <rect width="600" height="120" rx="8" fill="#f8fafc" stroke="#e2e8f0" />
-  <text x="300" y="65" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" fill="#64748b">{html.escape(message)}</text>
+    def _generate_empty_svg(self, message: str, theme_mode: Optional[str] = None) -> str:
+        theme_class = _resolve_svg_theme_class(theme_mode)
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 120" width="600" height="120" style="max-width: 100%; height: auto;" class="model-relationship-diagram empty-diagram-svg {theme_class}">
+  <style>
+    .empty-diagram-bg {{ fill: #f8fafc; stroke: #e2e8f0; }}
+    .empty-diagram-text {{ font-family: system-ui, sans-serif; font-size: 14px; fill: #64748b; }}
+
+    @media (prefers-color-scheme: dark) {{
+      :root.empty-diagram-svg:not([data-theme="light"]):not(.theme-force-light) .empty-diagram-bg,
+      :root:not([data-theme="light"]) .empty-diagram-svg:not(.theme-force-light) .empty-diagram-bg {{
+        fill: #16181d;
+        stroke: #343a46;
+      }}
+      :root.empty-diagram-svg:not([data-theme="light"]):not(.theme-force-light) .empty-diagram-text,
+      :root:not([data-theme="light"]) .empty-diagram-svg:not(.theme-force-light) .empty-diagram-text {{
+        fill: #94a3b8;
+      }}
+    }}
+
+    .theme-force-dark .empty-diagram-bg,
+    :root[data-theme="dark"] .empty-diagram-svg .empty-diagram-bg,
+    [data-theme="dark"] .empty-diagram-svg .empty-diagram-bg {{
+      fill: #16181d !important;
+      stroke: #343a46 !important;
+    }}
+    .theme-force-dark .empty-diagram-text,
+    :root[data-theme="dark"] .empty-diagram-svg .empty-diagram-text,
+    [data-theme="dark"] .empty-diagram-svg .empty-diagram-text {{
+      fill: #94a3b8 !important;
+    }}
+
+    .theme-force-light .empty-diagram-bg,
+    :root[data-theme="light"] .empty-diagram-svg .empty-diagram-bg,
+    [data-theme="light"] .empty-diagram-svg .empty-diagram-bg {{
+      fill: #f8fafc !important;
+      stroke: #e2e8f0 !important;
+    }}
+    .theme-force-light .empty-diagram-text,
+    :root[data-theme="light"] .empty-diagram-svg .empty-diagram-text,
+    [data-theme="light"] .empty-diagram-svg .empty-diagram-text {{
+      fill: #64748b !important;
+    }}
+  </style>
+  <rect width="600" height="120" rx="8" class="empty-diagram-bg" />
+  <text x="300" y="65" text-anchor="middle" class="empty-diagram-text">{html.escape(message)}</text>
 </svg>"""
 
     def _generate_defs_and_styles(

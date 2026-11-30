@@ -2,6 +2,7 @@
 Unit tests for the native HTML documentation generation in pbip_doc.docgen.
 """
 
+import inspect
 import json
 import os
 import shutil
@@ -10,18 +11,17 @@ import unittest
 from pathlib import Path
 
 from pbip_doc.docgen.config import DocGenConfig
-from pbip_doc.docgen.html_assets import get_html_css, get_html_js
-from pbip_doc.docgen.html_layout import HtmlLayoutBuilder, get_relative_root, get_sidebar_icon_svg
-from pbip_doc.docgen.html_builders import (
-    HtmlIndexBuilder,
-    HtmlTableBuilder,
-    HtmlMeasureBuilder,
-    HtmlVisualBuilder,
-    HtmlExpressionBuilder,
-    HtmlFunctionBuilder,
-    HtmlDataflowOverviewBuilder,
-)
-from pbip_doc.docgen.html_engine import HtmlDocGenerator
+from pbip_doc.docgen.html.assets import get_html_css, get_html_js
+from pbip_doc.docgen.html.layout import get_relative_root, resolve_logo_asset, WorkspaceHtmlLayoutBuilder
+from pbip_doc.codebase_scanner import WorkspaceScanResult, DiscoveredModel
+from pbip_doc.docgen.html.index import HtmlIndexBuilder
+from pbip_doc.docgen.html.table import HtmlTableBuilder
+from pbip_doc.docgen.html.measure import HtmlMeasureBuilder
+from pbip_doc.docgen.html.visual import HtmlVisualBuilder
+from pbip_doc.docgen.html.expression import HtmlExpressionBuilder
+from pbip_doc.docgen.html.function import HtmlFunctionBuilder
+from pbip_doc.docgen.html.dataflow import HtmlDataflowOverviewBuilder
+from pbip_doc.docgen.html.engine import HtmlDocGenerator
 from pbip_doc.parser import PBIPParser
 from pbip_doc.report_schema import (
     PBIPReportModel,
@@ -113,9 +113,19 @@ class TestHtmlLayoutBuilder(unittest.TestCase):
                 {"name": "Total Sales", "table": "Sales", "dax_expression": "SUM(Sales[Amount])"},
             ],
         }
-        self.layout = HtmlLayoutBuilder(
-            project_name="Test Project",
-            data=self.sample_data,
+        dm = DiscoveredModel(
+            name="TestModel",
+            path=Path("TestModel.SemanticModel"),
+            rel_path="TestModel.SemanticModel",
+            raw_name="TestModel.SemanticModel",
+            model_format="TMDL",
+            tables=["Sales", "Customer"],
+            table_roles={"Sales": "FACT", "Customer": "DIM"},
+            measures={"Total Sales": "Sales"},
+        )
+        scan = WorkspaceScanResult(root_path=Path("Test Project"), models={dm.artifact_id: dm})
+        self.layout = WorkspaceHtmlLayoutBuilder(
+            workspace_scan=scan,
             config=self.config,
         )
 
@@ -128,27 +138,28 @@ class TestHtmlLayoutBuilder(unittest.TestCase):
         page_html = self.layout.wrap_page(
             current_path="index.html",
             page_title="Model Overview",
-            breadcrumbs=[("Home", "./index.html")],
+            breadcrumbs=[("Workspace", None)],
             content_html="<h1>Welcome</h1>",
         )
         self.assertIn("<!DOCTYPE html>", page_html)
-        self.assertIn("<title>Model Overview - Test Model Docs Documentation</title>", page_html)
+        self.assertIn("<title>Model Overview | Test Model Docs</title>", page_html)
         self.assertIn('href="./assets/style.css"', page_html)
         self.assertNotIn('search_index.js', page_html)
         self.assertNotIn('<script', page_html)
         self.assertNotIn('assets/app.js', page_html)
         self.assertIn("Sales", page_html)
-        self.assertIn("Total Sales", page_html)
+        # ARC-011: atomic measures are never expanded in the universal sidebar
+        self.assertNotIn("Total Sales", page_html)
         self.assertIn("<h1>Welcome</h1>", page_html)
 
     def test_wrap_page_nested(self):
         page_html = self.layout.wrap_page(
-            current_path="measures/Sales/Total_Sales.html",
+            current_path="models/TestModel/measures/Sales/Total_Sales.html",
             page_title="Measure: Total Sales",
-            breadcrumbs=[("Home", "../../index.html"), ("Measures", None), ("Total Sales", None)],
+            breadcrumbs=[("Workspace", "../../../../index.html"), ("Measures", None), ("Total Sales", None)],
             content_html="<div>Measure Details</div>",
         )
-        self.assertIn('href="../../assets/style.css"', page_html)
+        self.assertIn('href="../../../../assets/style.css"', page_html)
         self.assertNotIn('search_index.js', page_html)
         self.assertNotIn('<script', page_html)
         self.assertNotIn('assets/app.js', page_html)
@@ -431,8 +442,7 @@ class TestHtmlBuilders(unittest.TestCase):
 
         # When power_query_lineage is enabled in layout, standard table has dataflow banner
         cfg_lineage = DocGenConfig(
-            include_dataflow=True,
-            include_expression_docs=True,
+            include_etl=True,
             layout_config={
                 "table": {
                     "tabs": [
@@ -467,7 +477,7 @@ class TestHtmlBuilders(unittest.TestCase):
         self.assertIn("YTD", html_cg)
 
         # 4. TableDocBuilder (Markdown): Parity
-        from pbip_doc.docgen.table_doc import TableDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
         md_pq = TableDocBuilder(tbl_pq, model, self.config, project_name="Test").build_markdown()
         self.assertIn("`FactSales`](../etl/FactSales.md)", md_pq)
 
@@ -532,8 +542,9 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
         self.assertIn("Ecommerce Sales KB", index_content)
         self.assertIn("Model Overview", index_content)
 
-        # 2. Assets (Zero-JS: only style.css emitted)
+        # 2. Assets (Zero-JS: style.css and deduplicated logo emitted)
         self.assertTrue((Path(self.temp_dir) / "assets" / "style.css").exists())
+        self.assertTrue((Path(self.temp_dir) / "assets" / "logo.svg").exists())
         self.assertFalse((Path(self.temp_dir) / "assets" / "app.js").exists())
         self.assertFalse((Path(self.temp_dir) / "assets" / "search_index.js").exists())
 
@@ -552,39 +563,39 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
 
     def test_config_scoped_overrides(self):
         cfg = DocGenConfig(
-            include_visual_svg_maps=True,
-            include_table_m_code=True,
+            include_relationship_diagrams=True,
+            include_yaml_frontmatter=True,
             overrides={
                 "reports/adhoc/*": {
-                    "include_visual_svg_maps": False,
+                    "include_relationship_diagrams": False,
                 },
                 "Special.Report": {
-                    "include_visual_svg_maps": False,
+                    "include_relationship_diagrams": False,
                 },
                 "models/HR": {
-                    "include_table_m_code": False,
+                    "include_yaml_frontmatter": False,
                 }
             }
         )
 
         # 1. Unmatched report uses defaults
         c1 = cfg.get_scoped_config("reports/standard/Sales.Report")
-        self.assertTrue(c1.include_visual_svg_maps)
-        self.assertTrue(c1.include_table_m_code)
+        self.assertTrue(c1.include_relationship_diagrams)
+        self.assertTrue(c1.include_yaml_frontmatter)
 
         # 2. Matched glob pattern overrides setting
         c2 = cfg.get_scoped_config("reports/adhoc/QuickTest.Report")
-        self.assertFalse(c2.include_visual_svg_maps)
-        self.assertTrue(c2.include_table_m_code)
+        self.assertFalse(c2.include_relationship_diagrams)
+        self.assertTrue(c2.include_yaml_frontmatter)
 
         # 3. Exact artifact name match
         c3 = cfg.get_scoped_config("Special.Report")
-        self.assertFalse(c3.include_visual_svg_maps)
+        self.assertFalse(c3.include_relationship_diagrams)
 
         # 4. Model override
         c4 = cfg.get_scoped_config("models/HR")
-        self.assertFalse(c4.include_table_m_code)
-        self.assertTrue(c4.include_visual_svg_maps)
+        self.assertFalse(c4.include_yaml_frontmatter)
+        self.assertTrue(c4.include_relationship_diagrams)
 
 
     def test_measure_table_name_collision_and_html_markdown_parity(self):
@@ -593,8 +604,8 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
         and renders upstream dependencies and full DAX formula consistently in both Markdown and HTML."""
         from pbip_doc.model_schema import PBIPSemanticModel, TableDefinition, MeasureDefinition, TableRole, TableRoleClassification
         from pbip_doc.measure_analyzer import MeasureDependencyResolver
-        from pbip_doc.docgen.engine import MarkdownDocGenerator
-        from pbip_doc.docgen.html_engine import HtmlDocGenerator
+        from pbip_doc.docgen.markdown.engine import MarkdownDocGenerator
+        from pbip_doc.docgen.html.engine import HtmlDocGenerator
 
         tbl_sales = TableDefinition(
             name="Sales",
@@ -628,12 +639,12 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
         model_dict = model.to_dict()
 
         # Markdown Verification
-        cfg = DocGenConfig(include_expression_chapter=True)
+        cfg = DocGenConfig()
         md_gen = MarkdownDocGenerator(cfg)
         md_docs = md_gen.generate_all_documents(model_dict)
         profit_md = md_docs["measures/Sales/Profit.md"]
-        self.assertIn("- [Cost](../Sales/Cost.md)", profit_md)
-        self.assertIn("- [Sales](../Sales/Sales.md)", profit_md)
+        self.assertIn("- [Cost](Cost.md)", profit_md)
+        self.assertIn("- [Sales](Sales.md)", profit_md)
         self.assertIn("[Profit] =", profit_md)
         self.assertIn("[Sales] - [Cost]", profit_md)
 
@@ -643,8 +654,9 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
         profit_html = html_docs["measures/Sales/Profit.html"]
         self.assertIn("[Cost]", profit_html)
         self.assertIn("[Sales]", profit_html)
-        self.assertIn("measures/Sales/Cost.html", profit_html)
-        self.assertIn("measures/Sales/Sales.html", profit_html)
+        self.assertIn('href="Cost.html"', profit_html)
+        self.assertIn('href="Sales.html"', profit_html)
+        self.assertNotIn('href="../../tables/Sales.html">[Sales]', profit_html)
         self.assertIn("Upstream Dependency (Preceding Measures in DAG - 2)", profit_html)
         self.assertIn("2 Upstream Precedents", profit_html)
         self.assertIn("[Profit] =\n[Sales] - [Cost]", profit_html)
@@ -652,41 +664,47 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
     def test_sidebar_icon_resolution(self):
         """Verifies resolution of sidebar icon parameter: default/large logo, compact logo, presets, inline, and custom."""
         # 1. Default / extended large logo and compact logo preset
-        default_svg = get_sidebar_icon_svg("default")
+        _, default_svg, _ = resolve_logo_asset("default")
         self.assertIn("<svg", default_svg)
         self.assertIn('viewBox="0 0 500 180"', default_svg)
         self.assertIn("pbip-doc", default_svg)
-        self.assertIn("currentColor", default_svg)
         self.assertIn("translate(86, 22)", default_svg)
 
-        large_logo_svg = get_sidebar_icon_svg("pbip_doc_logo_large.svg")
+        _, large_logo_svg, _ = resolve_logo_asset("pbip_doc_logo_large.svg")
         self.assertEqual(large_logo_svg, default_svg)
 
-        compact_logo_svg = get_sidebar_icon_svg("pbip_doc_logo.svg")
+        _, compact_logo_svg, _ = resolve_logo_asset("pbip_doc_logo.svg")
         self.assertIn("<svg", compact_logo_svg)
         self.assertIn('viewBox="0 0 180 180"', compact_logo_svg)
         self.assertIn("translate(86, 22)", compact_logo_svg)
         self.assertNotIn("pbip-doc", compact_logo_svg)
 
         # 2. Presets
-        cube_svg = get_sidebar_icon_svg("cube")
+        _, cube_svg, _ = resolve_logo_asset("cube")
         self.assertIn("<svg", cube_svg)
-        db_svg = get_sidebar_icon_svg("database")
+        _, db_svg, _ = resolve_logo_asset("database")
         self.assertIn("<svg", db_svg)
 
         # 3. Raw inline SVG
         raw_svg = '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="5"/></svg>'
-        res_raw = get_sidebar_icon_svg(raw_svg)
+        _, res_raw, _ = resolve_logo_asset(raw_svg)
         self.assertIn("<circle", res_raw)
 
-        # 4. Config integration
+        # 4. Config integration - static deduplicated logo emission (DEV-076)
         cfg = DocGenConfig(sidebar_icon="barchart")
-        layout = HtmlLayoutBuilder(project_name="Test", data={"tables": []}, config=cfg)
+        layout = WorkspaceHtmlLayoutBuilder(workspace_scan=WorkspaceScanResult(root_path=Path("Test")), config=cfg)
         wrapped = layout.wrap_page("index.html", "Test", [], "<p>Content</p>")
-        self.assertIn("sidebar-title-icon", wrapped)
-        self.assertIn("<line x1=\"18\"", wrapped)
+        self.assertIn('<img src="./assets/logo.svg" class="logo-icon" alt="Logo">', wrapped)
+        self.assertEqual(layout.logo_rel_path, "assets/logo.svg")
+        self.assertIn('<line x1="18"', layout.logo_content)
 
-        # 5. PNG image file support (Base64 Data-URI)
+        # Nested path relative resolution check
+        wrapped_nested = layout.wrap_page("tables/Customer.html", "Customer", [], "<p>Content</p>")
+        self.assertIn('<img src="../assets/logo.svg" class="logo-icon" alt="Logo">', wrapped_nested)
+        wrapped_deep = layout.wrap_page("reports/Sales/visuals/Page1.html", "Page1", [], "<p>Content</p>")
+        self.assertIn('<img src="../../../assets/logo.svg" class="logo-icon" alt="Logo">', wrapped_deep)
+
+        # 5. PNG image file support (Static byte emission, no Base64 inlining)
         import tempfile
         import os
         sample_png_bytes = (
@@ -699,32 +717,80 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
             tf_path = tf.name
 
         try:
-            res_png = get_sidebar_icon_svg(tf_path)
-            self.assertIn('<img src="data:image/png;base64,', res_png)
-            self.assertIn('class="sidebar-title-icon"', res_png)
+            rel_png, res_png, fn_png = resolve_logo_asset(tf_path)
+            self.assertEqual(rel_png, "assets/logo.png")
+            self.assertEqual(res_png, sample_png_bytes)
+            self.assertEqual(fn_png, "logo.png")
 
-            # In wrap_page via config
+            # In wrap_page via config: emits static assets/logo.png without Base64 in HTML
             cfg_png = DocGenConfig(sidebar_icon=tf_path)
-            layout_png = HtmlLayoutBuilder(project_name="TestPNG", data={"tables": []}, config=cfg_png)
+            layout_png = WorkspaceHtmlLayoutBuilder(workspace_scan=WorkspaceScanResult(root_path=Path("TestPNG")), config=cfg_png)
             wrapped_png = layout_png.wrap_page("index.html", "Test", [], "<p>Content</p>")
-            self.assertIn('<img src="data:image/png;base64,', wrapped_png)
+            self.assertIn('<img src="./assets/logo.png" class="logo-icon" alt="Logo">', wrapped_png)
+            self.assertEqual(layout_png.logo_rel_path, "assets/logo.png")
+            self.assertEqual(layout_png.logo_content, sample_png_bytes)
+
+            wrapped_png_nested = layout_png.wrap_page("models/Sales/tables/DimCustomer.html", "DimCustomer", [], "<p>Content</p>")
+            self.assertIn('<img src="../../../assets/logo.png" class="logo-icon" alt="Logo">', wrapped_png_nested)
         finally:
             if os.path.exists(tf_path):
                 os.remove(tf_path)
 
         # 6. Direct Data-URI and raw <img> tag
         data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
-        res_uri = get_sidebar_icon_svg(data_uri)
-        self.assertIn(f'<img src="{data_uri}"', res_uri)
+        _, res_uri, fn_uri = resolve_logo_asset(data_uri)
+        self.assertEqual(fn_uri, "logo.png")
+        self.assertIsInstance(res_uri, bytes)
 
         raw_img = '<img src="my_logo.png" alt="Company">'
-        res_img = get_sidebar_icon_svg(raw_img)
-        self.assertIn('<img class="sidebar-title-icon"', res_img)
+        _, res_img, fn_img = resolve_logo_asset(raw_img)
+        self.assertEqual(fn_img, "logo.svg")
 
         # 7. Non-existent PNG falls back safely to default SVG
-        res_nonexistent = get_sidebar_icon_svg("non_existent_brand_logo.png")
+        _, res_nonexistent, _ = resolve_logo_asset("non_existent_brand_logo.png")
         self.assertIn("<svg", res_nonexistent)
         self.assertEqual(res_nonexistent, default_svg)
+
+    def test_resolve_logo_asset_all_input_variants(self):
+        """DEV-077: Direct unit test for resolve_logo_asset covering all input variants without NameError."""
+        # 1. Raw SVG snippet
+        raw_svg = '<svg viewBox="0 0 10 10"><path d="M0 0"/></svg>'
+        rel_path, content, filename = resolve_logo_asset(raw_svg)
+        self.assertEqual(rel_path, "assets/logo.svg")
+        self.assertEqual(filename, "logo.svg")
+        self.assertIn("<svg", content)
+        self.assertIn("<path", content)
+        self.assertIsInstance(content, str)
+
+        # 2. Raw IMG snippet
+        raw_img = '<img src="custom.png">'
+        rel_path, content, filename = resolve_logo_asset(raw_img)
+        self.assertEqual(rel_path, "assets/logo.svg")
+        self.assertEqual(filename, "logo.svg")
+        self.assertIsInstance(content, str)
+
+        # 3. Data-URI SVG
+        data_uri_svg = "data:image/svg+xml;utf8,<svg></svg>"
+        rel_path, content, filename = resolve_logo_asset(data_uri_svg)
+        self.assertEqual(rel_path, "assets/logo.svg")
+        self.assertEqual(filename, "logo.svg")
+        self.assertIn("<svg", content)
+        self.assertIsInstance(content, str)
+
+        # 4. Data-URI PNG
+        data_uri_png = "data:image/png;base64,iVBORw0KGgo="
+        rel_path, content, filename = resolve_logo_asset(data_uri_png)
+        self.assertEqual(rel_path, "assets/logo.png")
+        self.assertEqual(filename, "logo.png")
+        self.assertIsInstance(content, bytes)
+
+        # 5. Built-in presets ('cube', 'database', 'default')
+        for preset in ("cube", "database", "default"):
+            rel_path, content, filename = resolve_logo_asset(preset)
+            self.assertEqual(rel_path, "assets/logo.svg")
+            self.assertEqual(filename, "logo.svg")
+            self.assertIn("<svg", content)
+            self.assertIsInstance(content, str)
 
     def test_html_visual_builder_reordered_filter_context_first(self):
         """Verifies that HtmlVisualBuilder presents Filter Context BEFORE dynamic visual details."""
@@ -806,10 +872,10 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
     def test_section_engine_and_tab_ordering_synchronization(self):
         """Verifies section ordering and automatic quicknav tab synchronization."""
         import re
-        from pbip_doc.docgen.index_doc import IndexDocBuilder
-        from pbip_doc.docgen.table_doc import TableDocBuilder
-        from pbip_doc.docgen.measure_doc import MeasureDocBuilder
-        from pbip_doc.docgen.function_doc import FunctionDocBuilder
+        from pbip_doc.docgen.markdown.index import IndexDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
+        from pbip_doc.docgen.markdown.measure import MeasureDocBuilder
+        from pbip_doc.docgen.markdown.function import FunctionDocBuilder
 
         model_data = {
             "model_name": "OrderModel",
@@ -869,7 +935,7 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
                 {"name": "ExecReport", "format": "PBIR", "pages_count": 3, "md_url": "../../reports/ExecReport/README.md", "html_url": "../../reports/ExecReport/index.html"}
             ],
         }
-        cfg = DocGenConfig(include_expression_chapter=True)
+        cfg = DocGenConfig()
 
         def assert_quicknav_matches_sections(html_str: str):
             nav_match = re.search(r'<nav class="page-tab-bar">(.*?)</nav>', html_str, re.DOTALL)
@@ -1051,7 +1117,7 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
             source_path="TestReport.Report",
             pages=[page],
         )
-        from pbip_doc.docgen.html_builders import HtmlVisualBuilder
+        from pbip_doc.docgen.html.visual import HtmlVisualBuilder
         page_html = HtmlVisualBuilder(
             page=page,
             report_model=report_model,
@@ -1131,20 +1197,20 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
         self.assertIn('Calculated &amp; Transformed Columns (1)', expr_html)
         self.assertIn('code-pq-col-Margin', expr_html)
 
-        from pbip_doc.docgen.expression_doc import ExpressionDocBuilder
+        from pbip_doc.docgen.markdown.expression import ExpressionDocBuilder
         md_expr = ExpressionDocBuilder(expr_data, model_with_cols, cfg, project_name="TestModel").build_markdown()
         self.assertIn("## Calculated & Transformed Columns (1)", md_expr)
         self.assertIn("| `Margin` | Calculated Column | `Added Custom` |", md_expr)
 
         # 3. Workspace Catalog Table Card Wrapping & Sidebar-Aligned Header SVGs
         from pbip_doc.codebase_scanner import WorkspaceScanResult, DiscoveredModel, DiscoveredReport
-        from pbip_doc.docgen.workspace_engine import WorkspaceDocGenerator
+        from pbip_doc.docgen.html.report import HtmlWorkspaceIndexBuilder
+        from pbip_doc.docgen.markdown.report import WorkspaceIndexDocBuilder
         from pathlib import Path
         m1 = DiscoveredModel(name="Model1", path=Path("test_ws/Model1"), rel_path="Model1/Model1.SemanticModel", raw_name="Model1", model_format="TMDL")
         r1 = DiscoveredReport(name="Report1", path=Path("test_ws/Report1"), rel_path="Report1/Report1.Report", raw_name="Report1", report_format="PBIR")
         scan = WorkspaceScanResult(root_path=Path("test_ws"), models={"m1": m1}, reports={"r1": r1})
-        gen = WorkspaceDocGenerator(cfg)
-        ws_html = gen._build_workspace_index_html(scan)
+        ws_html = HtmlWorkspaceIndexBuilder(scan, cfg).build_html()
 
         self.assertIn('<div class="content-card">', ws_html)
         self.assertIn('<div class="table-responsive">', ws_html)
@@ -1154,7 +1220,7 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
         self.assertIn('project-folder-icon table-header-icon', ws_html)
 
         # 4. Markdown Table Parity
-        ws_md = gen._build_workspace_index_markdown(scan)
+        ws_md = WorkspaceIndexDocBuilder(scan, cfg).build_markdown()
         self.assertIn("| Project Directory | ETL & Data Pipeline | Semantic Models | Reports & Dashboards |", ws_md)
         self.assertNotIn("Data Lineage & Dependency Matrix", ws_md)
         self.assertNotIn("Power Query Dataflow Inventory", ws_md)
@@ -1165,7 +1231,7 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
 
     def test_etl_badge_parity_and_nomenclature(self):
         """Verifies complete nomenclature and style parity for ETL badges across sidebar, header, and body."""
-        from pbip_doc.docgen.html_layout import get_expression_badge_info, HtmlLayoutBuilder
+        from pbip_doc.docgen.html.layout import get_expression_badge_info
 
         # 1. Classification & canonical tuple mapping
         self.assertEqual(get_expression_badge_info("LOADED_TABLE"), ("badge-etl-loaded", "Loaded", "Loaded"))
@@ -1193,17 +1259,15 @@ class TestHtmlDocGeneratorEndToEnd(unittest.TestCase):
             self.assertEqual(lbl, exp_lbl)
             self.assertEqual(short, exp_lbl)
 
-        # 3. Sidebar rendering in HtmlLayoutBuilder
+        # 3. Sidebar rendering in universal WorkspaceHtmlLayoutBuilder via HtmlDocGenerator
         cfg = DocGenConfig(output_format="html")
-        cfg.include_expression_docs = True
-        cfg.include_expression_sidebar_chapter = True
         model_data = {
-            "name": "TestModel",
+            "model_name": "TestModel",
             "expressions": [e_param, e_func, e_stage, e_load, e_inline],
             "tables": [],
         }
-        layout = HtmlLayoutBuilder(project_name="TestModel", data=model_data, config=cfg)
-        sidebar = layout._build_sidebar("index.html", ".")
+        docs = HtmlDocGenerator(cfg).generate_documents_dict(model_data)
+        sidebar = docs["index.html"]
 
         # Must contain modern badge-etl classes and aligned short labels
         self.assertIn('class="nav-item-badge badge badge-etl-param">Param</span>', sidebar)
@@ -1238,8 +1302,6 @@ class TestHtmlExtensionDocGen(unittest.TestCase):
         cfg = DocGenConfig(
             output_format="html",
             html_extension="aspx",
-            include_expression_docs=True,
-            include_expression_sidebar_chapter=True,
         )
         sample_model = {
             "model_name": "SalesModel",
@@ -1308,9 +1370,6 @@ class TestHtmlExtensionDocGen(unittest.TestCase):
         cfg = DocGenConfig(
             output_format="html",
             html_extension=".ASPX",  # Test robust normalization of leading dot and uppercase
-            include_visual_docs=True,
-            include_expression_docs=True,
-            include_expression_sidebar_chapter=True,
         )
 
         p1 = PageDefinition(page_id="Page1", display_name="Overview", page_number=1, visuals=[])
@@ -1463,7 +1522,7 @@ class TestHtmlThemePropagation(unittest.TestCase):
         )
 
     def test_get_html_theme_attr_and_wrap_page(self):
-        from pbip_doc.docgen.html_layout import get_html_theme_attr, resolve_html_theme_mode
+        from pbip_doc.docgen.html.layout import get_html_theme_attr, resolve_html_theme_mode
 
         self.assertIsNone(resolve_html_theme_mode(None))
         self.assertIsNone(resolve_html_theme_mode("auto"))
@@ -1487,8 +1546,8 @@ class TestHtmlThemePropagation(unittest.TestCase):
             ("dark", '<html lang="en" data-theme="dark">'),
         ]:
             cfg = DocGenConfig(output_format="html", html_theme=theme)
-            layout = HtmlLayoutBuilder("ThemeProj", sample_data, cfg)
-            html_out = layout.wrap_page("index.html", "Overview", [("Home", None)], "<p>Hi</p>")
+            layout = WorkspaceHtmlLayoutBuilder(WorkspaceScanResult(root_path=Path("ThemeProj")), cfg)
+            html_out = layout.wrap_page("index.html", "Overview", [("Workspace", None)], "<p>Hi</p>")
             self.assertIn(expected_tag, html_out)
 
     def test_single_model_html_theme_propagation(self):
@@ -1700,6 +1759,415 @@ class TestHtmlThemePropagation(unittest.TestCase):
         self.assertIn('<div class="kpi-label">Bound Reports</div>', html_out)
         self.assertIn('<div class="kpi-value">1</div>', html_out)
         self.assertIn('<div class="kpi-sub">Consuming Report</div>', html_out)
+
+    def test_html_streaming_generator_and_dict_parity(self):
+        """Verifies HtmlDocGenerator.generate_documents() is a lazy generator with exact parity to dict helpers."""
+        sample_dir = Path(__file__).resolve().parent.parent / "samples" / "Ecommerce_Sales"
+        cfg = DocGenConfig(output_format="html")
+        gen = HtmlDocGenerator(config=cfg)
+        stream = gen.generate_documents(str(sample_dir))
+        self.assertTrue(inspect.isgenerator(stream))
+
+        first_rel, first_content = next(stream)
+        self.assertEqual(first_rel, "assets/style.css")
+        self.assertTrue(len(first_content) > 0)
+
+        stream_dict = dict(gen.generate_documents(str(sample_dir)))
+        helper_dict = gen.generate_documents_dict(str(sample_dir))
+        legacy_dict = gen.generate_all_documents(str(sample_dir))
+
+        self.assertEqual(stream_dict, helper_dict)
+        self.assertEqual(stream_dict, legacy_dict)
+
+        with tempfile.TemporaryDirectory() as tmp_out:
+            written = gen.write_to_directory(str(sample_dir), target_dir=tmp_out)
+            self.assertIsInstance(written, list)
+            self.assertEqual(set(written), set(stream_dict.keys()))
+            for rel_path in written:
+                self.assertTrue((Path(tmp_out) / rel_path).is_file())
+
+    def test_html_measure_and_function_udf_tabular_layout(self):
+        """ARC-024: Verifies structured table layout for DAX UDFs in HTML measure and function builders."""
+        from pbip_doc.docgen.html.measure import HtmlMeasureBuilder
+        from pbip_doc.docgen.html.function import HtmlFunctionBuilder
+        from pbip_doc.docgen.markdown.function import FunctionDocBuilder
+
+        model_data = {
+            "model_name": "Corporate_DW",
+            "tables": [{"name": "Sales", "columns": []}],
+            "functions": [
+                {
+                    "name": "fx_Helper",
+                    "parameters_signature": "(val: double)",
+                    "return_type": "DOUBLE",
+                    "model_name": "Corporate_DW",
+                },
+                {
+                    "name": "fx_CalcMargin",
+                    "parameters_signature": "(cost: decimal, price: decimal)",
+                    "return_type": "SCALAR",
+                    "model_name": "Corporate_DW",
+                    "referenced_functions": ["fx_Helper"],
+                    "downstream_functions": ["fx_Downstream"],
+                },
+                {
+                    "name": "fx_Downstream",
+                    "parameters_signature": "()",
+                    "return_type": "Variant",
+                    "model_name": "Corporate_DW",
+                },
+            ],
+            "measures": [],
+        }
+
+        # 1. Measure referencing fx_CalcMargin
+        measure_data = {
+            "name": "MarginRate",
+            "table": "Sales",
+            "expression": "fx_CalcMargin([Cost], [Price])",
+            "referenced_functions": ["fx_CalcMargin"],
+            "direct_dependencies": [],
+            "all_upstream": [],
+            "downstream": [],
+        }
+        meas_builder = HtmlMeasureBuilder(
+            measure_data=measure_data,
+            full_model=model_data,
+            config=DocGenConfig(),
+            project_name="Corporate_DW",
+        )
+        meas_sec = meas_builder._section_upstream_dependency(".")
+        self.assertIsNotNone(meas_sec)
+        self.assertIn("Referenced DAX UDF Functions (1)", meas_sec.content)
+        self.assertIn("<th>Function</th>", meas_sec.content)
+        self.assertIn("<th>Parameters</th>", meas_sec.content)
+        self.assertIn("<th>Return Type</th>", meas_sec.content)
+        self.assertIn("<th>Data Model</th>", meas_sec.content)
+        self.assertIn("fx_CalcMargin()", meas_sec.content)
+        self.assertIn("(cost: decimal, price: decimal)", meas_sec.content)
+        self.assertIn("SCALAR", meas_sec.content)
+        self.assertIn("Corporate_DW", meas_sec.content)
+
+        # 2. Function referencing fx_Helper (Upstream) and fx_Downstream (Downstream)
+        fn_data = model_data["functions"][1]
+        fn_html_b = HtmlFunctionBuilder(fn_data, model_data, DocGenConfig(), project_name="Corporate_DW")
+
+        fn_up_sec = fn_html_b._section_upstream_dependency()
+        self.assertIsNotNone(fn_up_sec)
+        self.assertEqual(fn_up_sec.title, "Upstream Dependency (1)")
+        self.assertIn("Upstream Dependency (1)", fn_html_b.build_content())
+        self.assertIn("<th>Function</th>", fn_up_sec.content)
+        self.assertIn("fx_Helper()", fn_up_sec.content)
+        self.assertIn("(val: double)", fn_up_sec.content)
+        self.assertIn("DOUBLE", fn_up_sec.content)
+
+        fn_down_sec = fn_html_b._section_downstream_dependents(".")
+        self.assertIsNotNone(fn_down_sec)
+        self.assertIn("Dependent UDF Functions (1)", fn_down_sec.content)
+        self.assertIn("<th>Function</th>", fn_down_sec.content)
+        self.assertIn("fx_Downstream()", fn_down_sec.content)
+        self.assertIn("Variant", fn_down_sec.content)
+
+    def test_dev084_logo_svg_theme_coherence_and_balance_svg_colors(self):
+        """DEV-084: resolve_logo_asset and _balance_svg_colors honor html_theme ('light'/'dark'/'auto') and style curly brackets."""
+        from pbip_doc.docgen.html.layout import _balance_svg_colors
+
+        # 1. Forced light: #0078D4 / #2B579A, NO @media (prefers-color-scheme: dark)
+        _, svg_light, _ = resolve_logo_asset("default", html_theme="light")
+        self.assertIn("#0078D4", svg_light)
+        self.assertIn("#2B579A", svg_light)
+        self.assertNotIn("@media (prefers-color-scheme: dark)", svg_light)
+        self.assertIn('<g class="brand-stroke" fill="none"', svg_light)
+
+        # 2. Forced dark: #50E6FF / #E6E6E6, NO @media (prefers-color-scheme: dark)
+        _, svg_dark, _ = resolve_logo_asset("default", html_theme="dark")
+        self.assertIn("#50E6FF", svg_dark)
+        self.assertIn("#E6E6E6", svg_dark)
+        self.assertNotIn("@media (prefers-color-scheme: dark)", svg_dark)
+        self.assertIn('<g class="brand-stroke" fill="none"', svg_dark)
+
+        # 3. Auto: includes @media (prefers-color-scheme: dark)
+        _, svg_auto, _ = resolve_logo_asset("default", html_theme="auto")
+        self.assertIn("@media (prefers-color-scheme: dark)", svg_auto)
+        self.assertIn("#0078D4", svg_auto)
+        self.assertIn("#50E6FF", svg_auto)
+
+        # 4. Compact logo also tags isometric curly brackets with class="brand-stroke"
+        _, compact_dark, _ = resolve_logo_asset("pbip_doc_logo", html_theme="dark")
+        self.assertIn('<g class="brand-stroke" fill="none"', compact_dark)
+        self.assertIn("#50E6FF", compact_dark)
+        self.assertNotIn("@media (prefers-color-scheme: dark)", compact_dark)
+
+        # 5. _balance_svg_colors honors html_theme
+        raw_curr = '<svg viewBox="0 0 24 24"><path stroke="currentColor" fill="currentColor"/></svg>'
+        bal_light = _balance_svg_colors(raw_curr, html_theme="light")
+        bal_dark = _balance_svg_colors(raw_curr, html_theme="dark")
+        self.assertIn('stroke="#0078D4"', bal_light)
+        self.assertIn('stroke="#50E6FF"', bal_dark)
+        self.assertIn('xmlns="http://www.w3.org/2000/svg"', bal_dark)
+
+        # 6. WorkspaceHtmlLayoutBuilder propagates config.html_theme to assets/logo.svg
+        cfg_dark = DocGenConfig(output_format="html", html_theme="dark", sidebar_icon="cube")
+        layout_dark = WorkspaceHtmlLayoutBuilder(WorkspaceScanResult(root_path=Path("DarkPortal")), cfg_dark)
+        self.assertIn("#50E6FF", layout_dark.logo_content)
+        self.assertNotIn("@media (prefers-color-scheme: dark)", layout_dark.logo_content)
+
+    def test_dev085_logo_fallback_warnings_case_insensitive_and_base_path(self):
+        """DEV-085: Case-insensitive prefixes, stderr [WARNING] on fallback, and explicit base_path resolution."""
+        import contextlib
+        import io
+
+        # 1. Case-insensitive prefixes: <SVG>, DATA:IMAGE/SVG+XML, DATA:IMAGE/PNG
+        stderr_ok = io.StringIO()
+        with contextlib.redirect_stderr(stderr_ok):
+            rel_svg, content_svg, fn_svg = resolve_logo_asset('<SVG viewBox="0 0 10 10"><circle r="4"/></SVG>')
+            self.assertEqual(fn_svg, "logo.svg")
+            self.assertIn("xmlns=\"http://www.w3.org/2000/svg\"", content_svg)
+
+            rel_du_svg, content_du_svg, fn_du_svg = resolve_logo_asset("DATA:IMAGE/SVG+XML;UTF8,<svg><rect/></svg>")
+            self.assertEqual(fn_du_svg, "logo.svg")
+            self.assertIn("<rect/>", content_du_svg)
+
+            rel_du_png, content_du_png, fn_du_png = resolve_logo_asset("DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=")
+            self.assertEqual(fn_du_png, "logo.png")
+            self.assertIsInstance(content_du_png, bytes)
+
+            # Default presets must NOT emit warnings
+            resolve_logo_asset("default")
+            resolve_logo_asset("pbip_doc_logo_large.svg")
+        self.assertEqual(stderr_ok.getvalue(), "")
+
+        # 2. Non-existent custom logo file emits informative [WARNING]
+        stderr_missing = io.StringIO()
+        with contextlib.redirect_stderr(stderr_missing):
+            _, fallback_svg, _ = resolve_logo_asset("does_not_exist_logo.png")
+        self.assertIn("[WARNING]", stderr_missing.getvalue())
+        self.assertIn("does_not_exist_logo.png", stderr_missing.getvalue())
+        self.assertIn("<svg", fallback_svg)
+
+        # 3. Corrupted Data-URI emits [WARNING] and falls back safely
+        stderr_bad_uri = io.StringIO()
+        with contextlib.redirect_stderr(stderr_bad_uri):
+            _, fallback_uri_svg, _ = resolve_logo_asset("data:image/png;base64,!!!INVALID_BASE64!!!")
+        self.assertIn("[WARNING]", stderr_bad_uri.getvalue())
+        self.assertIn("<svg", fallback_uri_svg)
+
+        # 4. root_path passed to WorkspaceHtmlLayoutBuilder resolves relative custom logo
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_svg = Path(tmpdir) / "brand_custom.svg"
+            custom_svg.write_text('<svg viewBox="0 0 20 20"><rect width="20" height="20"/></svg>', encoding="utf-8")
+            cfg = DocGenConfig(output_format="html", sidebar_icon="brand_custom.svg")
+            layout = WorkspaceHtmlLayoutBuilder(WorkspaceScanResult(root_path=Path(tmpdir)), cfg)
+            self.assertIn('<rect width="20" height="20"/>', layout.logo_content)
+
+    def test_dev087_html_udf_table_escapes_href(self):
+        """DEV-087: _render_udf_dependency_table escapes fn_url with quote=True in href attribute."""
+        from pbip_doc.docgen.html.common import _render_udf_dependency_table
+
+        class _MockLinkResolver:
+            def resolve_function_url(self, fn_name, model_scoped=True):
+                return 'functions/a"b&c.html'
+
+        model_data = {
+            "model_name": "TestModel",
+            "functions": [{"name": "fx_Test", "parameters_signature": "(x: int)", "return_type": "INT"}],
+        }
+        table_html = _render_udf_dependency_table(["fx_Test"], model_data, link_resolver=_MockLinkResolver())
+        self.assertIn('href="functions/a&quot;b&amp;c.html"', table_html)
+
+    def test_arc019_html_etl_upstream_semantic_model_and_dataflow_overview(self):
+        """ARC-019: HTML Dataflow Overview & Expression page render Upstream Semantic Model callout with Zero-404 links."""
+        from pbip_doc.codebase_scanner import CodebaseScanner
+        from pbip_doc.docgen.link_resolver import PublicationScope
+        from pbip_doc.docgen.route_manifest import RouteManifest
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            up_dir = root / "Corporate_DW.SemanticModel" / "definition" / "tables"
+            up_dir.mkdir(parents=True)
+            (root / "Corporate_DW.SemanticModel" / "definition" / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+            (up_dir / "Fact_Sales.tmdl").write_text(
+                "table Fact_Sales\n\tcolumn Amount\n\t\tdataType: decimal\n\tpartition Fact_Sales = m\n\t\tsource =\n\t\t\tlet Source = Sql.Database(\"srv\", \"dw\") in Source\n",
+                encoding="utf-8",
+            )
+            comp_dir = root / "Composite_Sales.SemanticModel" / "definition"
+            (comp_dir / "tables").mkdir(parents=True)
+            (comp_dir / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+            (comp_dir / "expressions.tmdl").write_text(
+                "expression 'DirectQuery to AS - Corporate_DW' =\n\tlet\n\t\tSource = AnalysisServices.Database(\"powerbi://api.powerbi.com/v1.0/myorg/Corp\", \"Corporate_DW\")\n\tin\n\t\tSource\n",
+                encoding="utf-8",
+            )
+            (comp_dir / "tables" / "Fact_Sales.tmdl").write_text(
+                "table Fact_Sales\n\tmeasure 'Total Sales' = EXTERNALMEASURE(\"Total Sales\", INTEGER, \"DirectQuery to AS - Corporate_DW\")\n\tcolumn Amount\n\t\tdataType: decimal\n\tpartition Fact_Sales = entity\n\t\tmode: directQuery\n\t\texpressionSource: 'DirectQuery to AS - Corporate_DW'\n",
+                encoding="utf-8",
+            )
+
+            cfg = DocGenConfig(output_format="html")
+            scan = CodebaseScanner(root, cfg).scan(populate_symbols=True)
+            manifest = RouteManifest.build(
+                scan_result=scan,
+                scope=PublicationScope.from_config(cfg),
+                config=cfg,
+                is_workspace=True,
+            )
+            comp_dict = scan.get_model("Composite_Sales").model_obj.to_dict()
+
+            # 1. HtmlDataflowOverviewBuilder
+            df_html = HtmlDataflowOverviewBuilder(
+                comp_dict, cfg, project_name="Composite_Sales", route_manifest=manifest
+            ).build_content()
+            self.assertIn("Inherited Entity (DirectQuery)", df_html)
+            self.assertIn("Semantic Model", df_html)
+            self.assertIn('href="../../Corporate_DW/index.html"', df_html)
+            self.assertIn("Feeding Pipelines", df_html)
+            self.assertIn("Dataflow Pipeline Topology", df_html)
+            self.assertIn("[Semantic Model:", df_html)
+            self.assertNotIn("<script", df_html)
+
+            # 2. HtmlExpressionBuilder (in workspace -> clickable link)
+            expr_html = HtmlExpressionBuilder(
+                comp_dict["expressions"][0], comp_dict, cfg, project_name="Composite_Sales", route_manifest=manifest
+            ).build_content()
+            self.assertIn("Upstream Semantic Model", expr_html)
+            self.assertIn('href="../../Corporate_DW/index.html"', expr_html)
+            self.assertIn("Power BI / Fabric Semantic Model", expr_html)
+            self.assertIn("Inherited Tables Fed (1)", expr_html)
+            self.assertIn('href="../../Corporate_DW/tables/Fact_Sales.html"', expr_html)
+            self.assertIn("External Measures Linked:", expr_html)
+            self.assertNotIn("<script", expr_html)
+
+            # 3. HtmlExpressionBuilder (outside workspace -> External / Remote badge, zero broken links)
+            expr_html_ext = HtmlExpressionBuilder(
+                comp_dict["expressions"][0], comp_dict, cfg, project_name="Composite_Sales", route_manifest=None
+            ).build_content()
+            self.assertIn("Upstream Semantic Model", expr_html_ext)
+            self.assertIn("External / Remote", expr_html_ext)
+            self.assertNotIn("Corporate_DW/index.html", expr_html_ext)
+
+    def test_dev091_pbi_markers_etl_utils_and_real_css_tokens(self):
+        """DEV-091: PBI_ENDPOINT_MARKERS single source of truth, DRY ETL helpers in utils, and valid CSS tokens."""
+        from pbip_doc import m_step_graph, parser as pbip_parser
+        from pbip_doc.codebase_scanner import CodebaseScanner
+        from pbip_doc.docgen import utils as doc_utils
+        from pbip_doc.docgen.link_resolver import PublicationScope
+        from pbip_doc.docgen.route_manifest import RouteManifest
+        from pbip_doc.m_lineage import MLineageResolver
+        from pbip_doc.model_schema import PBI_ENDPOINT_MARKERS
+
+        # 1. Single source of truth for PBI_ENDPOINT_MARKERS
+        self.assertEqual(PBI_ENDPOINT_MARKERS, ("powerbi://", "api.powerbi.com", "pbiazure://"))
+        self.assertIs(MLineageResolver._PBI_ENDPOINT_MARKERS, PBI_ENDPOINT_MARKERS)
+        self.assertIs(m_step_graph.PBI_ENDPOINT_MARKERS, PBI_ENDPOINT_MARKERS)
+        self.assertIs(pbip_parser.PBI_ENDPOINT_MARKERS, PBI_ENDPOINT_MARKERS)
+        self.assertIs(doc_utils.PBI_ENDPOINT_MARKERS, PBI_ENDPOINT_MARKERS)
+
+        # 2. Pure ETL helpers in docgen/utils.py
+        cfg = DocGenConfig(output_format="html", excluded_tables=["Excluded_Tbl"])
+        sample_model = {
+            "model_name": "Composite_Hybrid_Sales",
+            "measures": [
+                {"name": "M1", "table": "Fact_Sales", "is_external_measure": True, "inherited_model_name": "Corporate_DW"},
+                {"name": "M2", "table": "Fact_Sales", "is_inherited": True, "inherited_model_name": "corporate_dw"},
+                {"name": "M_Excl", "table": "Excluded_Tbl", "is_external_measure": True, "inherited_model_name": "Corporate_DW"},
+                {"name": "M_Local", "table": "Fact_Sales", "is_external_measure": False},
+            ],
+            "upstream_models": [{"name": "Corporate_DW"}],
+        }
+        self.assertEqual(doc_utils.count_external_measures_for_model(sample_model, "Corporate_DW", cfg), 2)
+        self.assertEqual(doc_utils.count_external_measures_for_model(sample_model, "Remote Semantic Model", cfg), 0)
+
+        raw_sources = [
+            {"source_type": "ANALYSIS_SERVICES", "server": "powerbi://api.powerbi.com/v1.0/myorg/Corp", "database": "Corporate_DW"},
+            {"source_type": "POWERBI_SEMANTIC_MODEL", "server": "powerbi://api.powerbi.com/v1.0/myorg/Corp", "database": "Corporate_DW"},
+            {"source_type": "SQL_SERVER", "server": "sql01", "database": "LocalDW"},
+        ]
+        norm_srcs, remote_srcs = doc_utils.extract_normalized_expression_sources(raw_sources, sample_model, cfg)
+        self.assertEqual(len(norm_srcs), 3)
+        self.assertEqual(len(remote_srcs), 1)
+        self.assertTrue(remote_srcs[0]["is_remote_model"])
+        self.assertEqual(remote_srcs[0]["target_model_name"], "Corporate_DW")
+
+        sources_map = doc_utils.collect_etl_data_sources(
+            sample_model,
+            tables=[{"name": "Fact_Sales", "root_data_sources": [raw_sources[0]]}],
+            exprs=[{"query_name": "DirectQuery to AS - Corporate_DW", "root_sources": [raw_sources[1]], "downstream_tables": ["Fact_Sales", "Excluded_Tbl"]}],
+            config=cfg,
+        )
+        self.assertEqual(len(sources_map), 1)
+        only_entry = next(iter(sources_map.values()))
+        self.assertIn("Fact_Sales", only_entry["targets"])
+        self.assertIn("DirectQuery to AS - Corporate_DW", only_entry["targets"])
+        self.assertNotIn("Excluded_Tbl", only_entry["targets"])
+
+        flows = doc_utils.collect_upstream_model_flows(
+            sample_model,
+            exprs=[{"query_name": "DirectQuery to AS - Corporate_DW", "root_sources": [raw_sources[1]], "downstream_tables": ["Fact_Sales"]}],
+            inherited_tables=[
+                {"name": "Fact_Sales", "inherited_expression_source": "DirectQuery to AS - Corporate_DW", "inherited_model_name": "Corporate_DW"},
+                {"name": "Orphan_Dim", "inherited_model_name": "Finance_Core"},
+            ],
+            config=cfg,
+        )
+        self.assertEqual(len(flows), 2)
+        self.assertEqual(flows[0]["model_name"], "Corporate_DW")
+        self.assertEqual(flows[0]["tables"], ["Fact_Sales"])
+        self.assertEqual(flows[1]["model_name"], "Finance_Core")
+        self.assertEqual(flows[1]["expression"], "DirectQuery")
+        self.assertEqual(flows[1]["tables"], ["Orphan_Dim"])
+
+        # 3. Real CSS tokens in generated HTML for Composite_Hybrid_Sales (zero undefined variables)
+        undefined_tokens = (
+            "--bg-surface-alt",
+            "--bg-card",
+            "--text-secondary",
+            "--color-text-muted",
+            "--accent-color",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            up_dir = root / "Corporate_DW.SemanticModel" / "definition" / "tables"
+            up_dir.mkdir(parents=True)
+            (root / "Corporate_DW.SemanticModel" / "definition" / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+            (up_dir / "Fact_Sales.tmdl").write_text(
+                "table Fact_Sales\n\tcolumn Amount\n\t\tdataType: decimal\n\tpartition Fact_Sales = m\n\t\tsource =\n\t\t\tlet Source = Sql.Database(\"srv\", \"dw\") in Source\n",
+                encoding="utf-8",
+            )
+            comp_dir = root / "Composite_Hybrid_Sales.SemanticModel" / "definition"
+            (comp_dir / "tables").mkdir(parents=True)
+            (comp_dir / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+            (comp_dir / "expressions.tmdl").write_text(
+                "expression 'DirectQuery to AS - Corporate_DW' =\n\tlet\n\t\tSource = AnalysisServices.Database(\"powerbi://api.powerbi.com/v1.0/myorg/Corp\", \"Corporate_DW\")\n\tin\n\t\tSource\n",
+                encoding="utf-8",
+            )
+            (comp_dir / "tables" / "Fact_Sales.tmdl").write_text(
+                "table Fact_Sales\n\tmeasure 'Total Sales' = EXTERNALMEASURE(\"Total Sales\", INTEGER, \"DirectQuery to AS - Corporate_DW\")\n\tcolumn Amount\n\t\tdataType: decimal\n\tpartition Fact_Sales = entity\n\t\tmode: directQuery\n\t\texpressionSource: 'DirectQuery to AS - Corporate_DW'\n",
+                encoding="utf-8",
+            )
+
+            scan = CodebaseScanner(root, cfg).scan(populate_symbols=True)
+            manifest = RouteManifest.build(
+                scan_result=scan,
+                scope=PublicationScope.from_config(cfg),
+                config=cfg,
+                is_workspace=True,
+            )
+            comp_dict = scan.get_model("Composite_Hybrid_Sales").model_obj.to_dict()
+            df_html = HtmlDataflowOverviewBuilder(
+                comp_dict, cfg, project_name="Composite_Hybrid_Sales", route_manifest=manifest
+            ).build_content()
+            expr_html = HtmlExpressionBuilder(
+                comp_dict["expressions"][0], comp_dict, cfg, project_name="Composite_Hybrid_Sales", route_manifest=manifest
+            ).build_content()
+
+            self.assertIn("upstream-model-callout", expr_html)
+            self.assertIn("lineage-flow-item", df_html)
+            self.assertIn("var(--bg-surface-hover)", expr_html)
+            self.assertIn("var(--accent)", expr_html)
+            self.assertIn("var(--text-muted)", expr_html)
+            self.assertIn("var(--bg-surface-hover)", df_html)
+            for bad_tok in undefined_tokens:
+                self.assertNotIn(bad_tok, expr_html)
+                self.assertNotIn(bad_tok, df_html)
 
 
 if __name__ == "__main__":

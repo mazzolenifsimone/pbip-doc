@@ -1,26 +1,36 @@
 """
-Modular Markdown Document Generator for Data Model Tables.
-Follows the unified Section-Driven modular architecture.
-Optimized for dual consumption: human readability + AI RAG semantic search.
-100% Python Standard Library.
+Table Markdown Document Builder.
+
+Owns: TableDocBuilder (per-table Markdown documentation with schema, relationships, lineage, and code).
+Inputs: Table dict, canonical semantic model dict, DocGenConfig, optional RouteManifest.
+Outputs: Modular Markdown document with YAML frontmatter for a single semantic model table.
+Depends on: docgen.config, docgen.link_resolver, docgen.section_engine, docgen.layout_engine, docgen.relationship_diagram, docgen.utils, dax_formatter, m_formatter.
 """
 
-from typing import Dict, Any, List, Optional, Set, Tuple
-from .config import DocGenConfig
-from .section_engine import DocSection, assemble_markdown_document
-from .layout_engine import render_document_markdown
-from .utils import (
+from typing import Dict, Any, List, Optional
+from ..config import DocGenConfig
+from ..link_resolver import LinkResolver
+from ..section_engine import DocSection
+from ..layout_engine import render_document_markdown
+from ..utils import (
+    WS_REL_ROOT_FROM_TABLE,
     format_yaml_frontmatter,
     sanitize_filename,
-    join_doc_path,
     clean_project_name,
+    escape_markdown_table_cell,
     filter_local_scope_relationships,
     resolve_upstream_model_references,
-    resolve_model_index_url,
+    resolve_remote_table_context,
+    resolve_remote_table_url,
+    resolve_remote_measure_url,
+    resolve_manifest_entity_slug,
+    get_directlake_metadata,
+    get_partitions_summary,
+    get_known_udf_names,
 )
-from .relationship_diagram import normalize_role_key
-from ..dax_formatter import format_dax
-from ..m_formatter import format_m
+from ..relationship_diagram import normalize_role_key
+from ...dax_formatter import format_dax
+from ...m_formatter import format_m
 
 
 class TableDocBuilder:
@@ -34,6 +44,7 @@ class TableDocBuilder:
         full_model: Dict[str, Any],
         config: Optional[DocGenConfig] = None,
         project_name: Optional[str] = None,
+        route_manifest: Optional[Any] = None,
     ):
         self.table = table_data
         self.model = full_model
@@ -42,14 +53,27 @@ class TableDocBuilder:
             project_name or self.config.project_name or full_model.get("project_name") or full_model.get("model_name")
         )
         self.name = table_data.get("name", "UnnamedTable")
+        self.route_manifest = route_manifest
+        self.link_resolver = LinkResolver.for_entity_builder(
+            self.config,
+            self.route_manifest,
+            "table",
+            self.name,
+            f"{self.config.clean_tables_subdir}/{sanitize_filename(self.name)}.md",
+            is_html=False,
+            model_data=self.model,
+            project_name=self.project_name,
+        )
         self.role = table_data.get("role", "UNKNOWN")
         self.classification = table_data.get("classification_reasoning", {})
         self.columns = table_data.get("columns", [])
         self.measures = [
-            m for m in full_model.get("measures", []) if m.get("table") == self.name
+            m for m in full_model.get("measures", [])
+            if m.get("table") == self.name and self.config.is_measure_published(m)
         ]
 
         self.snowflake_paths = table_data.get("snowflake_paths", [])
+        self.known_udfs = get_known_udf_names(full_model)
 
         # Pre-filter Calculated Columns and Power Query Columns
         self.calc_cols: List[Dict[str, Any]] = []
@@ -75,7 +99,7 @@ class TableDocBuilder:
 
     def build_markdown(self) -> str:
         """Assembles all enabled modular sections into a pristine Markdown document according to document layout."""
-        frontmatter_str = self._build_frontmatter() if self.config.include_table_yaml_frontmatter else None
+        frontmatter_str = self._build_frontmatter() if self.config.include_yaml_frontmatter else None
         header_block = self._build_header_block()
 
         registry = {
@@ -89,6 +113,8 @@ class TableDocBuilder:
             "data_dictionary": self._section_data_dictionary,
             "columns": self._section_data_dictionary,
             "calculated_columns": self._section_calculated_columns,
+            "calculation_items": self._section_calculation_items,
+            "hierarchies": self._section_hierarchies,
             "relationship_table": self._section_relations,
             "relationships": self._section_relations,
             "measures": self._section_measures,
@@ -96,6 +122,7 @@ class TableDocBuilder:
             "power_query_lineage": self._section_power_query_lineage,
             "pq_columns": self._section_pq_columns,
             "rag": self._section_rag,
+            "rag_context": self._section_rag,
         }
 
         return render_document_markdown(
@@ -106,36 +133,13 @@ class TableDocBuilder:
             config=self.config,
         )
 
-    def _legacy_build_markdown(self) -> str:
-        """Assembles all enabled modular sections into a pristine Markdown document (deterministic section order)."""
-        frontmatter_str = self._build_frontmatter() if self.config.include_table_yaml_frontmatter else None
-        header_block = self._build_header_block()
-
-        sections = [
-            self._section_description(),
-            self._section_dax_formula(),
-            self._section_referenced_columns(),
-            self._section_data_sources(),
-            self._section_upstream_pipeline_dependencies(),
-            self._section_data_dictionary(),
-            self._section_relations(),
-            self._section_calculated_columns(),
-            self._section_measures(),
-            self._section_power_query_lineage(),
-            self._section_pq_columns(),
-            self._section_details(),
-            self._section_rag(),
-        ]
-
-        return assemble_markdown_document(frontmatter_str, header_block, sections)
-
     def _build_frontmatter(self) -> str:
         """Constructs YAML frontmatter for RAG indexing and cataloging."""
-        root_sources = [
-            str(s.get("connection_string", s.get("source_type", ""))).replace("\\", "/")
+        root_sources_count = sum(
+            1
             for s in self.table.get("root_data_sources", [])
             if s.get("connection_string") or s.get("source_type")
-        ]
+        )
 
         inc_policy = self.table.get("incremental_refresh_policy")
         has_inc_refresh = bool(inc_policy and inc_policy.get("is_enabled"))
@@ -156,6 +160,13 @@ class TableDocBuilder:
             tags.append("incremental_refresh")
             if inc_policy.get("mode") == "hybrid":
                 tags.append("hybrid_table")
+
+        storage_mode = self.table.get("storage_mode", "Import")
+        if self.table.get("source_type") == "DirectLake" or storage_mode == "DirectLake":
+            if "directlake" not in tags:
+                tags.append("directlake")
+        if str(storage_mode).startswith("Hybrid") and "hybrid_table" not in tags:
+            tags.append("hybrid_table")
 
         connected_dims = [
             d for d in self.table.get("connected_dimensions", [])
@@ -189,22 +200,25 @@ class TableDocBuilder:
             "is_inherited": self.table.get("is_inherited", False),
             "out_of_scope": self.table.get("out_of_scope", False),
             "source_type": self.table.get("source_type", "PowerQuery"),
-            "root_sources": root_sources,
-            "upstream_queries": self.table.get("upstream_queries_chain", []),
-            "connected_dimensions": connected_dims,
-            "connected_facts": connected_facts,
-            "reachable_lookups": reachable_lookups,
+            "storage_mode": storage_mode,
+            "partitions_count": len(self.table.get("partitions", []) or []),
+            "root_sources_count": root_sources_count,
+            "upstream_queries_count": len(self.table.get("upstream_queries_chain", [])),
+            "connected_dimensions_count": len(connected_dims),
+            "connected_facts_count": len(connected_facts),
+            "reachable_lookups_count": len(reachable_lookups),
             "tags": tags,
         }
         return format_yaml_frontmatter(frontmatter_data)
 
     def _build_header_block(self) -> str:
-        model_url = resolve_model_index_url(self.config, self.project_name, self.config.tables_subdir)
-        model_link = f"[{self.project_name}]({model_url})" if self.config.include_markdown_links else f"`{self.project_name}`"
+        model_url = self.link_resolver.resolve_model_overview_url()
+        model_link = f"[{self.project_name}]({model_url})" if model_url else f"`{self.project_name}`"
+        storage_mode = self.table.get("storage_mode", "Import")
         return "\n".join([
             f"# Table: `{self.name}`",
             "",
-            f"**Model**: {model_link} | **Architectural Role**: `{self.role}` | **Columns**: `{len(self.columns)}` | **Associated Measures**: `{len(self.measures)}`",
+            f"**Model**: {model_link} | **Architectural Role**: `{self.role}` | **Storage Mode**: `{storage_mode}` | **Columns**: `{len(self.columns)}` | **Associated Measures**: `{len(self.measures)}`",
         ])
 
     # 1. Description
@@ -221,19 +235,51 @@ class TableDocBuilder:
         lines.append("")
 
         if self.table.get("is_inherited"):
-            ent_label = self.table.get("inherited_entity_name") or self.name
-            if self.table.get("inherited_model_name"):
-                src_label = f" (Source Model: `{self.table.get('inherited_model_name')}`)"
+            t_ctx = resolve_remote_table_context(
+                self.table, self.name, self.model, route_manifest=self.route_manifest
+            )
+            ent_label = t_ctx["remote_table_name"] or self.name
+            inh_model = t_ctx["inherited_model_name"]
+            via_model = t_ctx.get("via_model")
+            via_suffix = f" *(via `{via_model}`)*" if via_model else ""
+            if inh_model:
+                src_label = f" (Source Model: `{inh_model}`){via_suffix}"
             elif self.table.get("inherited_expression_source"):
-                src_label = f" (Source: `{self.table.get('inherited_expression_source')}`)"
+                src_label = f" (Source: `{self.table.get('inherited_expression_source')}`){via_suffix}"
             else:
-                src_label = ""
-            ext_url = self.config.resolve_external_table_url(self.table)
-            if ext_url and self.config.include_markdown_links:
+                src_label = via_suffix
+            ext_url = resolve_remote_table_url(
+                self.table,
+                self.name,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_TABLE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+            )
+            if ext_url:
                 ent_display = f"[{ent_label}]({ext_url})"
             else:
                 ent_display = f"`{ent_label}`"
-            lines.append(f"> ℹ️ **Inherited Entity**: This table is inherited from upstream semantic model entity {ent_display}{src_label}.")
+            origin_note = f" — Origin: `{ent_label}`" if t_ctx["is_renamed"] else ""
+            lines.append(f"> ℹ️ **Inherited Entity**: This table is inherited from upstream semantic model entity {ent_display}{src_label}{origin_note}.")
+            lines.append("")
+
+        dl_meta = get_directlake_metadata(self.table)
+        if dl_meta:
+            q_ent = dl_meta["qualified_entity"]
+            exp_src = dl_meta.get("expression_source")
+            if exp_src:
+                exp_url = self.link_resolver.resolve_expression_url(exp_src, model_scoped=True) if self.config.include_etl else None
+                exp_display = f"[{exp_src}]({exp_url})" if exp_url else f"`{exp_src}`"
+                lines.append(
+                    f"> ⚡ **Fabric DirectLake Table**: Directly bound to OneLake Delta table `{q_ent}` via expression source {exp_display}."
+                )
+            else:
+                lines.append(
+                    f"> ⚡ **Fabric DirectLake Table**: Directly bound to OneLake Delta table `{q_ent}`."
+                )
             lines.append("")
 
         if self.table.get("source_type") == "CalculatedTable":
@@ -306,8 +352,6 @@ class TableDocBuilder:
         )
         if not is_calc:
             return None
-        if not getattr(self.config, "include_table_dax_formula", True):
-            return None
 
         lines = [
             "## DAX Table Expression",
@@ -324,6 +368,7 @@ class TableDocBuilder:
                 calc_expr,
                 name=self.name,
                 entity_type="calculated_table",
+                known_udfs=self.known_udfs,
             )
             lines.append(formatted_calc_expr)
             lines.append("```")
@@ -349,16 +394,23 @@ class TableDocBuilder:
         if not t_name:
             return "*Current Table*"
         if t_obj is not None and self.config.is_table_published(t_obj):
-            if not self.config.include_markdown_links:
-                return f"`{t_name}`"
-            clean_t = sanitize_filename(t_name)
-            if self.config.base_doc_url:
-                target_url = join_doc_path(self.config.base_doc_url, self.config.clean_tables_subdir, f"{clean_t}.md")
-            else:
-                target_url = f"{clean_t}.md"
-            return f"[{t_name}]({target_url})"
-        ext_url = self.config.resolve_external_table_url(t_obj) if t_obj else None
-        if ext_url and self.config.include_markdown_links:
+            target_url = self.link_resolver.resolve_table_url(t_name, model_scoped=True)
+            return f"[{t_name}]({target_url})" if target_url else f"`{t_name}`"
+        ext_url = (
+            resolve_remote_table_url(
+                t_obj,
+                t_name,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_TABLE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+            )
+            if t_obj
+            else None
+        )
+        if ext_url:
             return f"[{t_name}]({ext_url}) *(External)*"
         return f"`{t_name}`"
 
@@ -370,8 +422,6 @@ class TableDocBuilder:
             or normalize_role_key(self.table.get("role")) == "CALCULATED_TABLE"
         )
         if not is_calc:
-            return None
-        if not getattr(self.config, "include_table_referenced_columns", True):
             return None
 
         refs = self.get_upstream_model_references()
@@ -400,8 +450,6 @@ class TableDocBuilder:
             c_name = c_entry["column"]
             lines.append(f"| Column | {t_cell} | `[{c_name}]` |")
 
-        meas_sub = self.config.clean_measures_subdir
-        model_tables = self.model.get("tables", []) or []
         for m_entry in ref_measures:
             m_name = m_entry["name"]
             m_home_tbl = m_entry["home_table"]
@@ -409,20 +457,27 @@ class TableDocBuilder:
             home_tbl_obj = m_entry["home_table_obj"]
 
             if m_obj is not None and m_home_tbl and self.config.is_measure_published(m_obj):
-                clean_home_tbl = sanitize_filename(m_home_tbl)
-                clean_m = sanitize_filename(m_name)
-                if self.config.include_markdown_links:
-                    if self.config.base_doc_url:
-                        m_url = join_doc_path(self.config.base_doc_url, meas_sub, clean_home_tbl, f"{clean_m}.md") if meas_sub else join_doc_path(self.config.base_doc_url, clean_home_tbl, f"{clean_m}.md")
-                    else:
-                        m_url = f"../{meas_sub}/{clean_home_tbl}/{clean_m}.md" if meas_sub else f"../{clean_home_tbl}/{clean_m}.md"
-                    m_cell = f"[{m_name}]({m_url})"
-                else:
-                    m_cell = f"`{m_name}`"
+                m_url = self.link_resolver.resolve_measure_url(m_home_tbl, m_name, model_scoped=True)
+                m_cell = f"[{m_name}]({m_url})" if m_url else f"`{m_name}`"
                 scope_cell = self._format_ref_table_md(m_home_tbl, home_tbl_obj)
             else:
-                ext_m_url = self.config.resolve_external_measure_url(m_obj, model_tables) if m_obj else None
-                if ext_m_url and self.config.include_markdown_links:
+                ext_m_url = (
+                    resolve_remote_measure_url(
+                        m_obj,
+                        m_name,
+                        m_home_tbl or "",
+                        home_tbl_obj,
+                        self.model,
+                        self.config,
+                        WS_REL_ROOT_FROM_TABLE,
+                        ".md",
+                        route_manifest=self.route_manifest,
+                        from_doc_path=self.link_resolver.current_doc_path,
+                    )
+                    if m_obj
+                    else None
+                )
+                if ext_m_url:
                     m_cell = f"[{m_name}]({ext_m_url}) *(External)*"
                 else:
                     m_cell = f"`{m_name}`"
@@ -497,6 +552,18 @@ class TableDocBuilder:
                 "pipeline": "Internal DAX Engine",
                 "upstream_chain": [],
             })
+        elif self.table.get("source_type") == "DirectLake":
+            dl_meta = get_directlake_metadata(self.table) or {}
+            sources.append({
+                "source_type": "FABRIC_LAKEHOUSE",
+                "connection": f"DirectLake: {dl_meta.get('qualified_entity') or self.name}",
+                "server": "—",
+                "database": "—",
+                "schema": dl_meta.get("schema_name") or "—",
+                "item": dl_meta.get("entity_name") or self.name,
+                "pipeline": "Fabric DirectLake",
+                "upstream_chain": list(upstream),
+            })
         elif self.table.get("is_inherited"):
             sources.append({
                 "source_type": "Inherited Entity",
@@ -505,7 +572,7 @@ class TableDocBuilder:
                 "database": self.table.get("inherited_model_name") or "—",
                 "schema": "—",
                 "item": self.table.get("inherited_entity_name") or self.name,
-                "pipeline": "Direct Lake / AS Composite",
+                "pipeline": "AS / Semantic Model Composite",
                 "upstream_chain": list(upstream),
             })
         else:
@@ -633,10 +700,8 @@ class TableDocBuilder:
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
 
-        clean_tbl = sanitize_filename(self.name)
-        expr_sub = self.config.clean_expressions_subdir
         is_etl_loaded = (
-            self.table.get("source_type") not in ("CalculatedTable", "CalculationGroup")
+            self.table.get("source_type") not in ("CalculatedTable", "CalculationGroup", "DirectLake")
             and (self.table.get("role") or "").upper() not in ("CALCULATION_GROUP", "CALC_GROUP")
             and not self.table.get("is_inherited")
             and (
@@ -654,22 +719,17 @@ class TableDocBuilder:
             db = f"`{s['database']}`" if s["database"] != "—" else "—"
             sch = f"`{s.get('schema', '—')}`" if s.get("schema") and s["schema"] != "—" else "—"
             itm = f"`{s.get('item', '—')}`" if s.get("item") and s["item"] != "—" else "—"
-            target_url = join_doc_path(self.config.base_doc_url, expr_sub, f"{clean_tbl}.md") if self.config.base_doc_url else f"../{expr_sub}/{clean_tbl}.md"
-            tbl_pipe_label = (
-                f"[`{self.name}`]({target_url})"
-                if (is_etl_loaded and getattr(self.config, "include_expression_docs", True) and self.config.include_markdown_links)
-                else f"`{self.name}`"
-            )
+            target_url = self.link_resolver.resolve_expression_url(self.name, model_scoped=True) if (is_etl_loaded and self.config.include_etl) else None
+            tbl_pipe_label = f"[`{self.name}`]({target_url})" if target_url else f"`{self.name}`"
 
-            if self.config.include_markdown_links and s.get("upstream_chain"):
+            if self.config.include_etl and s.get("upstream_chain"):
                 pipe_parts = []
                 for q in s["upstream_chain"]:
-                    clean_q = sanitize_filename(q)
-                    q_target_url = join_doc_path(self.config.base_doc_url, expr_sub, f"{clean_q}.md") if self.config.base_doc_url else f"../{expr_sub}/{clean_q}.md"
-                    pipe_parts.append(f"[{q}]({q_target_url})")
+                    q_target_url = self.link_resolver.resolve_expression_url(q, model_scoped=True)
+                    pipe_parts.append(f"[{q}]({q_target_url})" if q_target_url else f"`{q}`")
                 pipe_parts.append(tbl_pipe_label)
                 pipe = " ➔ ".join(pipe_parts)
-            elif is_etl_loaded and getattr(self.config, "include_expression_docs", True) and self.config.include_markdown_links:
+            elif is_etl_loaded and self.config.include_etl:
                 pipe_raw = s.get("pipeline") or "Direct Ingestion"
                 if pipe_raw == "Direct Ingestion":
                     pipe = f"Direct Ingestion ➔ {tbl_pipe_label}"
@@ -680,6 +740,23 @@ class TableDocBuilder:
             else:
                 pipe = s["pipeline"]
             md_lines.append(f"| {stype} | {conn} | {srv} | {db} | {sch} | {itm} | {pipe} |")
+
+        partitions_rows = get_partitions_summary(self.table)
+        if partitions_rows:
+            md_lines.extend([
+                "",
+                f"### Partitions ({len(partitions_rows)})",
+                "",
+                "| Partition Name | Storage Mode | Source Type | Entity / Reference |",
+                "| :--- | :--- | :--- | :--- |",
+            ])
+            for pr in partitions_rows:
+                p_name_cell = f"`{escape_markdown_table_cell(pr['name'])}`"
+                p_mode_cell = f"`{escape_markdown_table_cell(pr['mode'])}`"
+                p_type_cell = f"`{escape_markdown_table_cell(pr['source_type'])}`"
+                p_ref_escaped = escape_markdown_table_cell(pr["reference"])
+                p_ref_cell = f"`{p_ref_escaped}`" if p_ref_escaped and p_ref_escaped != "—" else "—"
+                md_lines.append(f"| {p_name_cell} | {p_mode_cell} | {p_type_cell} | {p_ref_cell} |")
 
         return DocSection(
             section_id="tab-sources",
@@ -704,12 +781,8 @@ class TableDocBuilder:
         ]
 
         for d in deps:
-            clean_name = d["clean_name"]
-            if self.config.base_doc_url:
-                target_url = join_doc_path(self.config.base_doc_url, self.config.clean_expressions_subdir, f"{clean_name}.md")
-            else:
-                target_url = f"../{self.config.clean_expressions_subdir}/{clean_name}.md"
-            q_link = f"[{d['name']}]({target_url})" if self.config.include_markdown_links else f"`{d['name']}`"
+            target_url = self.link_resolver.resolve_expression_url(d["name"], model_scoped=True) if self.config.include_etl else None
+            q_link = f"[{d['name']}]({target_url})" if target_url else f"`{d['name']}`"
             md_lines.append(f"| {q_link} | `{d['role']}` | {d['value_details']} | {d['consumed_in']} |")
 
         return DocSection(
@@ -721,9 +794,6 @@ class TableDocBuilder:
 
     # 3. Data Dictionary
     def _section_data_dictionary(self) -> Optional[DocSection]:
-        if not self.config.include_table_columns_dictionary:
-            return None
-
         lines = [
             f"## Columns Data Dictionary ({len(self.columns)} fields)",
             "",
@@ -768,6 +838,10 @@ class TableDocBuilder:
             elif is_pq:
                 op_lbl = col.get("m_operation") or "Power Query"
                 desc_parts.append(f"*(PQ: {op_lbl})*")
+            if col.get("sort_by_column"):
+                desc_parts.append(f"*(Sort by: `{_clean_cell(col.get('sort_by_column'))}`)*")
+            if col.get("summarize_by"):
+                desc_parts.append(f"*(Summarize: `{_clean_cell(col.get('summarize_by'))}`)*")
             desc = " ".join(desc_parts) or "—"
 
             lines.append(f"| {name} | {dtype} | {col_type} | {fmt} | {desc} |")
@@ -785,7 +859,14 @@ class TableDocBuilder:
         if not self.direct_rels and normalize_role_key(self.table.get("role")) != "FACT":
             return None
 
-        diag_url = self.config.resolve_table_diagram_svg_url(self.name)
+        target_model_name = (self.model.get("model_name") if isinstance(self.model, dict) else None) or self.project_name
+        table_slug = resolve_manifest_entity_slug(
+            self.route_manifest,
+            "table",
+            self.name,
+            preferred_model=target_model_name,
+        )
+        diag_url = self.config.resolve_table_diagram_svg_url(self.name, table_slug=table_slug)
         is_fact = (normalize_role_key(self.table.get("role")) == "FACT")
         diagram_title = "Star Cluster Relationship Diagram" if is_fact else "1-Hop Relationship Diagram"
         lines = [
@@ -801,11 +882,33 @@ class TableDocBuilder:
             content="\n".join(lines),
         )
 
+    def _format_rel_table_md(self, tbl_name: str) -> str:
+        tbl_obj = next((t for t in self.model.get("tables", []) if t.get("name") == tbl_name), None)
+        is_pub = self.config.is_table_published(tbl_obj) if tbl_obj else True
+        if is_pub:
+            target_url = self.link_resolver.resolve_table_url(tbl_name, model_scoped=True)
+            return f"[{tbl_name}]({target_url})" if target_url else f"`{tbl_name}`"
+        ext_url = (
+            resolve_remote_table_url(
+                tbl_obj,
+                tbl_name,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_TABLE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+            )
+            if tbl_obj
+            else None
+        )
+        if ext_url:
+            return f"[{tbl_name}]({ext_url}) *(Inherited Entity)*"
+        badge = " *(Inherited Entity)*" if (tbl_obj and tbl_obj.get("is_inherited")) else ""
+        return f"`{tbl_name}`{badge}"
+
     # 4. Relations
     def _section_relations(self) -> Optional[DocSection]:
-        if not self.config.include_table_topology_section:
-            return None
-
         lines = ["## Model Topology & Relationships"]
 
         connected_dims = [
@@ -816,20 +919,7 @@ class TableDocBuilder:
         if connected_dims:
             lines.append("### Directly Connected Dimensions:")
             for dim in connected_dims:
-                dim_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == dim), None)
-                is_pub = self.config.is_table_published(dim_tbl) if dim_tbl else True
-                if is_pub and self.config.include_markdown_links:
-                    clean_dim = sanitize_filename(dim)
-                    target_url = join_doc_path(self.config.base_doc_url, self.config.clean_tables_subdir, f"{clean_dim}.md") if self.config.base_doc_url else f"{clean_dim}.md"
-                    link = f"[{dim}]({target_url})"
-                else:
-                    ext_url = self.config.resolve_external_table_url(dim_tbl) if dim_tbl else None
-                    if ext_url and self.config.include_markdown_links:
-                        link = f"[{dim}]({ext_url}) *(Inherited Entity)*"
-                    else:
-                        badge = " *(Inherited Entity)*" if (dim_tbl and dim_tbl.get("is_inherited")) else ""
-                        link = f"`{dim}`{badge}"
-                lines.append(f"- {link} (1:N Relationship)")
+                lines.append(f"- {self._format_rel_table_md(dim)} (1:N Relationship)")
 
         connected_facts = [
             fact for fact in self.table.get("connected_facts", [])
@@ -839,22 +929,9 @@ class TableDocBuilder:
         if connected_facts:
             lines.append("### Directly Filtered Fact Tables:")
             for fact in connected_facts:
-                fact_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == fact), None)
-                is_pub = self.config.is_table_published(fact_tbl) if fact_tbl else True
-                if is_pub and self.config.include_markdown_links:
-                    clean_fact = sanitize_filename(fact)
-                    target_url = join_doc_path(self.config.base_doc_url, self.config.clean_tables_subdir, f"{clean_fact}.md") if self.config.base_doc_url else f"{clean_fact}.md"
-                    link = f"[{fact}]({target_url})"
-                else:
-                    ext_url = self.config.resolve_external_table_url(fact_tbl) if fact_tbl else None
-                    if ext_url and self.config.include_markdown_links:
-                        link = f"[{fact}]({ext_url}) *(Inherited Entity)*"
-                    else:
-                        badge = " *(Inherited Entity)*" if (fact_tbl and fact_tbl.get("is_inherited")) else ""
-                        link = f"`{fact}`{badge}"
-                lines.append(f"- {link} (1:N Relationship)")
+                lines.append(f"- {self._format_rel_table_md(fact)} (1:N Relationship)")
 
-        if self.config.include_table_snowflake_paths and self.snowflake_paths:
+        if self.snowflake_paths:
             valid_paths = [
                 p for p in self.snowflake_paths
                 if not any(self.config.is_table_excluded(n) for n in p.get("path", []))
@@ -927,6 +1004,7 @@ class TableDocBuilder:
                 name=c_name,
                 entity_type="calculated_column",
                 table_name=self.name,
+                known_udfs=self.known_udfs,
             )
             lines.append(formatted_c_expr)
             lines.append("```")
@@ -939,9 +1017,95 @@ class TableDocBuilder:
             content="\n".join(lines).strip(),
         )
 
+    def _section_calculation_items(self) -> Optional[DocSection]:
+        calc_items = self.table.get("calculation_items") or []
+        if not calc_items:
+            return None
+
+        lines = [
+            f"## Calculation Items ({len(calc_items)})",
+            "",
+        ]
+        precedence = self.table.get("calculation_group_precedence")
+        if precedence is not None:
+            lines.append(f"**Precedence**: `{precedence}`")
+            lines.append("")
+
+        lines.extend([
+            "| Name | Ordinal | Expression | Dynamic Format String | Description |",
+            "| :--- | :---: | :--- | :--- | :--- |",
+        ])
+        for item in calc_items:
+            ci_name = escape_markdown_table_cell(item.get("name", "Item"))
+            ci_ord = item.get("ordinal")
+            ci_ord_str = f"`{ci_ord}`" if ci_ord is not None else "—"
+            raw_expr = " ".join(str(item.get("expression") or "").split())
+            ci_expr = f"`{escape_markdown_table_cell(raw_expr)}`" if raw_expr else "—"
+            raw_fmt = " ".join(str(item.get("format_string_definition") or "").split())
+            ci_fmt = f"`{escape_markdown_table_cell(raw_fmt)}`" if raw_fmt else "—"
+            raw_desc = " ".join(str(item.get("description") or "").split())
+            ci_desc = escape_markdown_table_cell(raw_desc) if raw_desc else "—"
+            lines.append(f"| **{ci_name}** | {ci_ord_str} | {ci_expr} | {ci_fmt} | {ci_desc} |")
+
+        return DocSection(
+            section_id="tab-calc-items",
+            title="Calculation Items",
+            nav_label=f"Calculation Items ({len(calc_items)})",
+            content="\n".join(lines).strip(),
+        )
+
+    def _section_hierarchies(self) -> Optional[DocSection]:
+        hierarchies = self.table.get("hierarchies") or []
+        if not hierarchies:
+            return None
+
+        lines = [
+            f"## Hierarchies ({len(hierarchies)})",
+            "",
+        ]
+        for h in hierarchies:
+            h_name = h.get("name", "Hierarchy")
+            suffix_parts = []
+            if h.get("is_hidden"):
+                suffix_parts.append("*(Hidden)*")
+            if h.get("display_folder"):
+                suffix_parts.append(f"*(Folder: `{h.get('display_folder')}`)*")
+            suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
+            lines.append(f"### {h_name}{suffix}")
+            lines.append("")
+            if h.get("description"):
+                lines.append(f"> {h.get('description')}")
+                lines.append("")
+
+            levels = h.get("levels") or []
+            if levels:
+                lines.extend([
+                    "| Ordinal | Level | Source Column | Description |",
+                    "| :---: | :--- | :--- | :--- |",
+                ])
+                for lvl in levels:
+                    l_ord = lvl.get("ordinal")
+                    l_ord_str = f"`{l_ord}`" if l_ord is not None else "—"
+                    l_name = escape_markdown_table_cell(lvl.get("name", "Level"))
+                    l_col = escape_markdown_table_cell(lvl.get("column") or "")
+                    l_col_cell = f"`{l_col}`" if l_col else "—"
+                    l_desc = escape_markdown_table_cell(" ".join(str(lvl.get("description") or "").split())) or "—"
+                    lines.append(f"| {l_ord_str} | **{l_name}** | {l_col_cell} | {l_desc} |")
+                lines.append("")
+            else:
+                lines.append("*No levels defined.*")
+                lines.append("")
+
+        return DocSection(
+            section_id="tab-hierarchies",
+            title="Hierarchies",
+            nav_label=f"Hierarchies ({len(hierarchies)})",
+            content="\n".join(lines).strip(),
+        )
+
     # 6. Measures
     def _section_measures(self) -> Optional[DocSection]:
-        if not (self.config.include_table_measures_list and self.measures):
+        if not self.measures:
             return None
 
         lines = [
@@ -953,26 +1117,10 @@ class TableDocBuilder:
             "| :--- | :---: | :--- | :--- | :--- |",
         ]
 
-        clean_tbl = sanitize_filename(self.name)
-        meas_sub = self.config.clean_measures_subdir
         for m in sorted(self.measures, key=lambda x: (x.get("calculation_depth", 0), x.get("name", ""))):
             m_name = m.get("name")
-            sanitized = sanitize_filename(m_name)
-            is_m_pub = self.config.is_measure_published(m)
-            if is_m_pub and self.config.include_markdown_links:
-                if self.config.base_doc_url:
-                    meas_path = join_doc_path(self.config.base_doc_url, meas_sub, clean_tbl, f"{sanitized}.md") if meas_sub else join_doc_path(self.config.base_doc_url, clean_tbl, f"{sanitized}.md")
-                else:
-                    meas_path = f"../{meas_sub}/{clean_tbl}/{sanitized}.md" if meas_sub else f"../{clean_tbl}/{sanitized}.md"
-                link = f"[{m_name}]({meas_path})"
-            elif is_m_pub:
-                link = f"`[{m_name}]`"
-            else:
-                ext_url = self.config.resolve_external_measure_url(m, self.model.get("tables", []))
-                if ext_url and self.config.include_markdown_links:
-                    link = f"[{m_name}]({ext_url}) *(External)*"
-                else:
-                    link = f"`[{m_name}]` *(External)*"
+            meas_path = self.link_resolver.resolve_measure_url(self.name, m_name, model_scoped=True)
+            link = f"[{m_name}]({meas_path})" if meas_path else f"`[{m_name}]`"
             depth = f"Depth {m.get('calculation_depth', 0)}"
             deps = ", ".join(f"`[{d}]`" for d in m.get("direct_measure_dependencies", [])) or "— (Base Measure)"
             fmt = f"`{m.get('format_string')}`" if m.get("format_string") else "—"
@@ -989,9 +1137,6 @@ class TableDocBuilder:
 
     # 7. Power Query Lineage
     def _section_power_query_lineage(self) -> Optional[DocSection]:
-        if not self.config.include_table_lineage_section:
-            return None
-
         if self.table.get("source_type") == "CalculatedTable":
             return self._section_dax_formula()
 
@@ -1029,16 +1174,17 @@ class TableDocBuilder:
             and bool(raw_m or (isinstance(lineage_node, dict) and (lineage_node.get("steps") or lineage_node.get("full_m_expression"))))
         )
 
-        clean_tbl = sanitize_filename(self.name)
         lines = [
             "## Power Query Lineage & Physical Sources",
             "",
         ]
 
-        if has_m_pipeline and self.config.include_expression_docs:
-            df_link = f"[`{self.name}`](../{self.config.clean_expressions_subdir}/{clean_tbl}.md)" if self.config.include_markdown_links else f"`{self.name}`"
-            lines.append(f"> 🔄 **ETL Query**: View the complete Power Query M transformation pipeline, step-by-step diagnostics, and parameters in {df_link}.")
-            lines.append("")
+        if has_m_pipeline and self.config.include_etl:
+            df_url = self.link_resolver.resolve_expression_url(self.name, model_scoped=True)
+            if df_url:
+                df_link = f"[`{self.name}`]({df_url})"
+                lines.append(f"> 🔄 **ETL Query**: View the complete Power Query M transformation pipeline, step-by-step diagnostics, and parameters in {df_link}.")
+                lines.append("")
         elif not has_m_pipeline:
             src_type_desc = self.table.get("source_type") or "internal semantic model engine"
             lines.append(f"> ℹ️ *This entity is defined via {src_type_desc} without a dedicated Power Query M dataflow transformation pipeline.*")
@@ -1095,9 +1241,8 @@ class TableDocBuilder:
                 refs_raw = st.get("referenced_queries", []) if isinstance(st, dict) else getattr(st, "referenced_queries", [])
                 ref_links = []
                 for r in refs_raw:
-                    if self.config.include_markdown_links and r in known_expr_names:
-                        clean_r = sanitize_filename(r)
-                        target_url = join_doc_path(self.config.base_doc_url, self.config.clean_expressions_subdir, f"{clean_r}.md") if self.config.base_doc_url else f"../{self.config.clean_expressions_subdir}/{clean_r}.md"
+                    target_url = self.link_resolver.resolve_expression_url(r, model_scoped=True) if (self.config.include_etl and r in known_expr_names) else None
+                    if target_url:
                         ref_links.append(f"[{r}]({target_url})")
                     else:
                         ref_links.append(f"`{r}`")
@@ -1116,10 +1261,9 @@ class TableDocBuilder:
             for m in merges:
                 s_name = m.get("step_name", "Merge") if isinstance(m, dict) else getattr(m, "step_name", "Merge")
                 j_query_raw = m.get("joined_query") if isinstance(m, dict) else getattr(m, "joined_query", "")
-                if self.config.include_markdown_links and j_query_raw in known_expr_names:
-                    clean_j = sanitize_filename(j_query_raw)
-                    target_url = join_doc_path(self.config.base_doc_url, self.config.clean_expressions_subdir, f"{clean_j}.md") if self.config.base_doc_url else f"../{self.config.clean_expressions_subdir}/{clean_j}.md"
-                    j_query = f"[{j_query_raw}]({target_url})"
+                j_url = self.link_resolver.resolve_expression_url(j_query_raw, model_scoped=True) if (self.config.include_etl and j_query_raw in known_expr_names) else None
+                if j_url:
+                    j_query = f"[{j_query_raw}]({j_url})"
                 else:
                     j_query = f"`{j_query_raw}`"
                 j_kind = m.get("join_kind", "LeftOuter") if isinstance(m, dict) else getattr(m, "join_kind", "LeftOuter")
@@ -1132,7 +1276,7 @@ class TableDocBuilder:
                 exp_cols = ", ".join(f"`{c}`" for c in (m.get("expanded_columns", []) if isinstance(m, dict) else getattr(m, "expanded_columns", []))) or "—"
                 lines.append(f"| `{s_name}` | {j_query} | `{j_kind}` | {keys_str} | {exp_cols} |")
 
-        if self.config.include_table_m_code and lineage_node and lineage_node.get("full_m_expression"):
+        if lineage_node and lineage_node.get("full_m_expression"):
             raw_m = lineage_node["full_m_expression"]
             formatted_m = format_m(raw_m)
             lines.append("")
@@ -1214,9 +1358,8 @@ class TableDocBuilder:
             for r in reasons:
                 lines.append(f"  - {r}")
 
-        if self.config.include_table_incremental_refresh:
-            lines.append("")
-            lines.append(self._build_incremental_refresh_chapter())
+        lines.append("")
+        lines.append(self._build_incremental_refresh_chapter())
 
         return DocSection(
             section_id="tab-tech",
@@ -1266,7 +1409,7 @@ class TableDocBuilder:
             "",
             "| Parameter | Configuration | Description |",
             "| :--- | :--- | :--- |",
-            f"| **Status** | `Enabled` | Partitioned incremental refresh active. |",
+            "| **Status** | `Enabled` | Partitioned incremental refresh active. |",
             f"| **Policy Type** | `{policy_type}` | Type of incremental policy applied. |",
             f"| **Storage Mode** | {mode_badge} | Historical partitions mode and real-time handling. |",
             f"| **Historical Window (Store)** | `{rolling_desc}` | Total historical data retained across partitions. |",
@@ -1308,9 +1451,6 @@ class TableDocBuilder:
 
     # 10. Semantic Context for AI & RAG (always after Details)
     def _section_rag(self) -> Optional[DocSection]:
-        if not self.config.include_table_rag_hints:
-            return None
-
         col_names = [f"`{c.get('name')}`" for c in self.columns[:10]]
         sample_cols = ", ".join(col_names)
         if len(self.columns) > 10:

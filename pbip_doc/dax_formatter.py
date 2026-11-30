@@ -1,7 +1,7 @@
 """DAX Expression Formatter for pbip-doc.
 
 Provides robust DAX formatting conforming to common industry standards (SQLBI / DAX Formatter style):
-- Strips comments (//, --, /* ... */) while protecting string literals and identifiers.
+- Delegates lexical tokenization and comment stripping to pbip_doc.dax_lexer (Single Source of Truth).
 - Cleans markdown/TMDL code fences (```dax).
 - Prepends canonical entity signature header ([Measure] =, 'Table'[Column] =, 'Table' =, FUNCTION Name(...) =).
 - Capitalizes standard DAX keywords and built-in functions.
@@ -9,7 +9,10 @@ Provides robust DAX formatting conforming to common industry standards (SQLBI / 
 """
 
 import re
-from typing import Optional, List, Tuple
+from collections.abc import Mapping
+from typing import Dict, Iterable, List, Optional
+
+from .dax_lexer import DaxToken, tokenize_dax, strip_dax_comments
 
 # Fixed DAX core syntax keywords and interval / enum literals (not followed by parentheses)
 DAX_SYNTAX_KEYWORDS = {
@@ -25,99 +28,7 @@ DAX_SYNTAX_KEYWORDS = {
     "TRUE", "FALSE", "BLANK",
 }
 
-
-def strip_dax_comments(dax: str) -> str:
-    """Strips line comments (//, --) and block comments (/* ... */) from DAX code.
-
-    Preserves text inside string literals ("..."), bracketed identifiers ([...]),
-    and single-quoted table names ('...').
-    """
-    if not dax:
-        return ""
-
-    result = []
-    i = 0
-    n = len(dax)
-
-    while i < n:
-        ch = dax[i]
-
-        # String literal "..."
-        if ch == '"':
-            start = i
-            i += 1
-            while i < n:
-                if dax[i] == '"':
-                    if i + 1 < n and dax[i + 1] == '"':
-                        i += 2
-                    else:
-                        i += 1
-                        break
-                else:
-                    i += 1
-            result.append(dax[start:i])
-            continue
-
-        # Bracketed identifier [...]
-        if ch == '[':
-            start = i
-            i += 1
-            while i < n:
-                if dax[i] == ']':
-                    if i + 1 < n and dax[i + 1] == ']':
-                        i += 2
-                    else:
-                        i += 1
-                        break
-                else:
-                    i += 1
-            result.append(dax[start:i])
-            continue
-
-        # Quoted table identifier '...'
-        if ch == "'":
-            start = i
-            i += 1
-            while i < n:
-                if dax[i] == "'":
-                    if i + 1 < n and dax[i + 1] == "'":
-                        i += 2
-                    else:
-                        i += 1
-                        break
-                else:
-                    i += 1
-            result.append(dax[start:i])
-            continue
-
-        # Single-line comment //
-        if ch == '/' and i + 1 < n and dax[i + 1] == '/':
-            i += 2
-            while i < n and dax[i] not in ('\r', '\n'):
-                i += 1
-            continue
-
-        # Single-line comment --
-        if ch == '-' and i + 1 < n and dax[i + 1] == '-':
-            i += 2
-            while i < n and dax[i] not in ('\r', '\n'):
-                i += 1
-            continue
-
-        # Multi-line comment /* ... */
-        if ch == '/' and i + 1 < n and dax[i + 1] == '*':
-            i += 2
-            while i < n:
-                if dax[i] == '*' and i + 1 < n and dax[i + 1] == '/':
-                    i += 2
-                    break
-                i += 1
-            continue
-
-        result.append(ch)
-        i += 1
-
-    return "".join(result)
+_PREFIX_KEYWORD_BEFORE_BRACKET = frozenset(("VAR", "RETURN", "IN", "NOT"))
 
 
 def _clean_surrounding_backticks(code: str) -> str:
@@ -133,7 +44,7 @@ def _strip_existing_signature(
     expression: str,
     name: Optional[str] = None,
     table_name: Optional[str] = None,
-    entity_type: str = "measure"
+    entity_type: str = "measure",
 ) -> str:
     """Strips any existing signature (e.g. `[Total Sales] =` or `Total Sales =` or `'Table'[Col] =`)
     from the beginning of the expression to avoid duplicate headers.
@@ -152,7 +63,7 @@ def _strip_existing_signature(
     if table_name:
         clean_tbl = table_name.strip("[]'\"")
         patterns.append(r"^'" + re.escape(clean_tbl) + r"'\s*\[" + re.escape(clean_name) + r"\]\s*=")
-        patterns.append(r'^' + re.escape(clean_tbl) + r'\s*\[" + re.escape(clean_name) + r"\]\s*=')
+        patterns.append(r'^' + re.escape(clean_tbl) + r'\s*\[' + re.escape(clean_name) + r'\]\s*=')
 
     if entity_type == "function":
         patterns.append(r'^(?:FUNCTION\s+)?' + re.escape(clean_name) + r'(?:\s*\([^)]*\))?\s*=>')
@@ -171,7 +82,7 @@ def _format_signature(
     name: Optional[str],
     entity_type: str = "measure",
     table_name: Optional[str] = None,
-    parameters_signature: Optional[str] = None
+    parameters_signature: Optional[str] = None,
 ) -> str:
     """Builds the canonical header signature for the entity.
 
@@ -210,119 +121,10 @@ def _format_signature(
     return f"[{clean_name}] ="
 
 
-class DaxToken:
-    """Represents a token in a DAX expression."""
-    def __init__(self, kind: str, value: str):
-        self.kind = kind
-        self.value = value
-
-    def __repr__(self):
-        return f"({self.kind}, {self.value!r})"
-
-
-def _tokenize(dax: str) -> List[DaxToken]:
-    """Tokenizes stripped DAX code into typed tokens."""
-    tokens = []
-    i = 0
-    n = len(dax)
-
-    while i < n:
-        ch = dax[i]
-
-        if ch in ('\r', '\n'):
-            if ch == '\r' and i + 1 < n and dax[i + 1] == '\n':
-                i += 2
-            else:
-                i += 1
-            tokens.append(DaxToken('NEWLINE', '\n'))
-            continue
-
-        if ch in (' ', '\t'):
-            start = i
-            while i < n and dax[i] in (' ', '\t'):
-                i += 1
-            tokens.append(DaxToken('WHITESPACE', ' '))
-            continue
-
-        if ch == '"':
-            start = i
-            i += 1
-            while i < n:
-                if dax[i] == '"':
-                    if i + 1 < n and dax[i + 1] == '"':
-                        i += 2
-                    else:
-                        i += 1
-                        break
-                else:
-                    i += 1
-            tokens.append(DaxToken('STRING', dax[start:i]))
-            continue
-
-        if ch == '[':
-            start = i
-            i += 1
-            while i < n and dax[i] != ']':
-                i += 1
-            if i < n:
-                i += 1
-            tokens.append(DaxToken('BRACKET', dax[start:i]))
-            continue
-
-        if ch == "'":
-            start = i
-            i += 1
-            while i < n and dax[i] != "'":
-                i += 1
-            if i < n:
-                i += 1
-            tokens.append(DaxToken('TABLE', dax[start:i]))
-            continue
-
-        if ch == '(':
-            tokens.append(DaxToken('LPAREN', '('))
-            i += 1
-            continue
-
-        if ch == ')':
-            tokens.append(DaxToken('RPAREN', ')'))
-            i += 1
-            continue
-
-        if ch == ',':
-            tokens.append(DaxToken('COMMA', ','))
-            i += 1
-            continue
-
-        # Multi-char operators
-        two = dax[i:i+2]
-        if two in ('&&', '||', '<=', '>=', '<>', '=='):
-            tokens.append(DaxToken('OPERATOR', two))
-            i += 2
-            continue
-
-        if ch in ('=', '<', '>', '+', '-', '*', '/', '^', '&'):
-            tokens.append(DaxToken('OPERATOR', ch))
-            i += 1
-            continue
-
-        if ch.isalnum() or ch in ('_', '.'):
-            start = i
-            while i < n and (dax[i].isalnum() or dax[i] in ('_', '.')):
-                i += 1
-            tokens.append(DaxToken('WORD', dax[start:i]))
-            continue
-
-        tokens.append(DaxToken('OTHER', ch))
-        i += 1
-
-    return tokens
-
-
 def _get_prev_meaningful_token(tokens: List[DaxToken], idx: int) -> Optional[DaxToken]:
     i = idx - 1
     while i >= 0:
-        if tokens[i].kind not in ('WHITESPACE', 'NEWLINE'):
+        if tokens[i].kind not in ("WHITESPACE", "NEWLINE", "COMMENT"):
             return tokens[i]
         i -= 1
     return None
@@ -332,111 +134,163 @@ def _get_next_meaningful_token(tokens: List[DaxToken], idx: int) -> Optional[Dax
     i = idx + 1
     n = len(tokens)
     while i < n:
-        if tokens[i].kind not in ('WHITESPACE', 'NEWLINE'):
+        if tokens[i].kind not in ("WHITESPACE", "NEWLINE", "COMMENT"):
             return tokens[i]
         i += 1
     return None
 
 
-def _format_tokens(tokens: List[DaxToken]) -> str:
+def _normalize_known_udfs(known_udfs: Optional[Iterable[str]]) -> Dict[str, str]:
+    """Normalizes known model UDF names into a {lowercase_name: canonical_name} lookup map."""
+    if not known_udfs:
+        return {}
+    lookup: Dict[str, str] = {}
+    if isinstance(known_udfs, Mapping):
+        for k, v in known_udfs.items():
+            key = str(k).strip().lower()
+            val = str(v).strip() if v else str(k).strip()
+            if key and val:
+                lookup[key] = val
+    else:
+        for item in known_udfs:
+            if item:
+                clean = str(item).strip()
+                if clean:
+                    lookup[clean.lower()] = clean
+    return lookup
+
+
+def _format_tokens(
+    tokens: List[DaxToken],
+    known_udfs: Optional[Iterable[str]] = None,
+) -> str:
     """Processes tokens to capitalize functions/keywords, normalize spacing and indentation."""
-    # Step 1: Normalize casing and detect function calls
+    # Step 1: Normalize casing and detect function calls without mutating input tokens
     variables = set()
+    udf_lookup = _normalize_known_udfs(known_udfs)
+    normalized: List[DaxToken] = []
 
     for idx, tok in enumerate(tokens):
-        if tok.kind == 'WORD':
+        if tok.kind == "NUMBER":
+            normalized.append(tok)
+            continue
+
+        if tok.kind == "WORD":
             # Check if preceded by VAR
             prev_tok = _get_prev_meaningful_token(tokens, idx)
-            if prev_tok and prev_tok.kind == 'WORD' and prev_tok.value.upper() == 'VAR':
+            if prev_tok and prev_tok.kind == "WORD" and prev_tok.value.upper() == "VAR":
                 variables.add(tok.value.lower())
+                normalized.append(tok)
                 continue
 
             # Check if followed by [ -> table name
             next_tok = _get_next_meaningful_token(tokens, idx)
-            if next_tok and next_tok.kind == 'BRACKET':
+            if next_tok and next_tok.kind == "BRACKET":
+                normalized.append(tok)
                 continue
 
             # If it's a variable reference, preserve casing
             if tok.value.lower() in variables:
-                continue
-
-            # If numeric literal, skip
-            if re.match(r'^-?\d+(?:\.\d+)?$', tok.value):
+                normalized.append(tok)
                 continue
 
             # 1. Core DAX syntax keywords and bare literals
-            if tok.value.upper() in DAX_SYNTAX_KEYWORDS:
-                tok.value = tok.value.upper()
+            upper_val = tok.value.upper()
+            if upper_val in DAX_SYNTAX_KEYWORDS:
+                normalized.append(DaxToken(tok.kind, upper_val, tok.start, tok.end))
                 continue
 
             # 2. Structural DAX function invocation:
             # In DAX grammar, any identifier followed by '(' is syntactically a function call.
-            # This dynamically supports 100% of current, future, and custom DAX functions without maintaining a static list.
-            if next_tok and next_tok.kind == 'LPAREN':
-                tok.value = tok.value.upper()
+            # Known model UDFs preserve their canonical casing; standard/unrecognized DAX functions are uppercased.
+            if next_tok and next_tok.kind == "LPAREN":
+                lower_val = tok.value.lower()
+                if lower_val in udf_lookup:
+                    normalized.append(DaxToken(tok.kind, udf_lookup[lower_val], tok.start, tok.end))
+                else:
+                    normalized.append(DaxToken(tok.kind, upper_val, tok.start, tok.end))
                 continue
 
+        normalized.append(tok)
+
     # Step 2: Build formatted output with proper indentation
-    has_newlines = any(t.kind == 'NEWLINE' for t in tokens)
-    has_var = any(t.kind == 'WORD' and t.value == 'VAR' for t in tokens)
+    has_newlines = any(t.kind == "NEWLINE" for t in normalized)
+    has_var = any(t.kind == "WORD" and t.value == "VAR" for t in normalized)
     is_multiline = has_newlines or has_var
 
     if not is_multiline:
-        return _render_inline(tokens)
+        return _render_inline(normalized)
     else:
-        return _render_multiline(tokens)
+        return _render_multiline(normalized)
+
+
+def _is_unary_minus(meaningful: List[DaxToken], idx: int) -> bool:
+    """Returns True if meaningful[idx] is a unary '-' operator."""
+    tok = meaningful[idx]
+    if tok.kind != "OPERATOR" or tok.value != "-":
+        return False
+    if idx == 0:
+        return True
+    prev = meaningful[idx - 1]
+    if prev.kind in ("LPAREN", "LBRACE", "COMMA", "SEMI", "OPERATOR"):
+        return True
+    if prev.kind == "WORD" and prev.value in _PREFIX_KEYWORD_BEFORE_BRACKET:
+        return True
+    return False
 
 
 def _render_inline(tokens: List[DaxToken]) -> str:
-    out = []
+    """Renders a single line of tokens with canonical DAX spacing."""
+    meaningful = [
+        t for t in tokens if t.kind not in ("WHITESPACE", "NEWLINE", "COMMENT")
+    ]
+    if not meaningful:
+        return ""
 
-    for idx, tok in enumerate(tokens):
-        if tok.kind in ('WHITESPACE', 'NEWLINE'):
-            continue
+    out: List[str] = []
 
-        prev_tok = _get_prev_meaningful_token(tokens, idx)
-
-        # Spacing before tok
-        if prev_tok:
-            if tok.kind == 'COMMA':
+    for idx, tok in enumerate(meaningful):
+        if idx > 0:
+            prev_tok = meaningful[idx - 1]
+            if prev_tok.kind == "AT":
+                # Keep @ prefix attached to following identifier/bracket (e.g. @Param)
                 pass
-            elif tok.kind == 'RPAREN':
-                # No space before ) if empty args ()
-                if prev_tok.kind != 'LPAREN':
-                    out.append(' ')
-            elif tok.kind == 'LPAREN':
-                # Space before ( if preceded by WORD (function call)
-                if prev_tok.kind == 'WORD':
-                    out.append(' ')
-                elif prev_tok.kind in ('OPERATOR', 'COMMA'):
-                    out.append(' ')
-            elif tok.kind == 'BRACKET':
-                # No space between TABLE/WORD and [ (e.g. Table[Col])
-                if prev_tok.kind not in ('TABLE', 'WORD'):
-                    out.append(' ')
-            elif tok.kind == 'OPERATOR':
-                # Check unary minus
-                if tok.value == '-' and (prev_tok.kind in ('LPAREN', 'COMMA', 'OPERATOR') or prev_tok.value in ('VAR', 'RETURN')):
+            elif _is_unary_minus(meaningful, idx - 1):
+                # Keep unary '-' attached to its operand (e.g. -5, -1.5, -[Measure])
+                pass
+            elif tok.kind in ("COMMA", "SEMI"):
+                pass
+            elif tok.kind == "RPAREN":
+                # No space inside empty parens ()
+                if prev_tok.kind != "LPAREN":
+                    out.append(" ")
+            elif tok.kind == "RBRACE":
+                # No space inside empty braces {}
+                if prev_tok.kind != "LBRACE":
+                    out.append(" ")
+            elif tok.kind == "LPAREN":
+                # Space before ( after function name, operator, separator, or opening brace
+                if prev_tok.kind in ("WORD", "TABLE", "BRACKET", "OPERATOR", "COMMA", "SEMI", "LBRACE"):
+                    out.append(" ")
+            elif tok.kind == "LBRACE":
+                out.append(" ")
+            elif tok.kind == "BRACKET":
+                # No space between TABLE/WORD and [ (e.g. Sales[Amount], 'Client''s Sales'[Amount])
+                if prev_tok.kind == "TABLE":
+                    pass
+                elif prev_tok.kind == "WORD" and prev_tok.value not in _PREFIX_KEYWORD_BEFORE_BRACKET:
                     pass
                 else:
-                    out.append(' ')
+                    out.append(" ")
+            elif tok.kind == "OPERATOR":
+                out.append(" ")
             else:
-                # Normal word, string, table, etc.
-                if prev_tok.kind == 'LPAREN':
-                    out.append(' ')
-                elif prev_tok.kind == 'OPERATOR':
-                    out.append(' ')
-                elif prev_tok.kind == 'COMMA':
-                    out.append(' ')
-                else:
-                    out.append(' ')
+                # WORD, NUMBER, STRING, TABLE, AT, OTHER
+                out.append(" ")
 
         out.append(tok.value)
 
-    res = "".join(out)
-    # Fix empty parens: "( )" -> "()"
-    res = re.sub(r'\(\s+\)', '()', res)
-    return res.strip()
+    return "".join(out).strip()
 
 
 def _render_multiline(tokens: List[DaxToken]) -> str:
@@ -446,14 +300,14 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
     indent_level = 0
     paren_depth_stack = []
 
-    meaningful_tokens = [t for t in tokens if t.kind != 'WHITESPACE']
+    meaningful_tokens = [t for t in tokens if t.kind not in ("WHITESPACE", "COMMENT")]
     n = len(meaningful_tokens)
     idx = 0
 
     while idx < n:
         tok = meaningful_tokens[idx]
 
-        if tok.kind == 'NEWLINE':
+        if tok.kind == "NEWLINE":
             if current_line:
                 lines.append((indent_level, current_line))
                 current_line = []
@@ -461,7 +315,7 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
             continue
 
         # Handle VAR statement start
-        if tok.kind == 'WORD' and tok.value == 'VAR':
+        if tok.kind == "WORD" and tok.value == "VAR":
             if current_line:
                 lines.append((indent_level, current_line))
                 current_line = []
@@ -471,7 +325,7 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
             continue
 
         # Handle RETURN statement start
-        if tok.kind == 'WORD' and tok.value == 'RETURN':
+        if tok.kind == "WORD" and tok.value == "RETURN":
             if current_line:
                 lines.append((indent_level, current_line))
                 current_line = []
@@ -481,13 +335,13 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
             continue
 
         # Closing parenthesis on a line
-        if tok.kind == 'RPAREN':
+        if tok.kind == "RPAREN":
             if paren_depth_stack:
                 target_indent = paren_depth_stack.pop()
                 if not current_line:
                     indent_level = target_indent
 
-        if tok.kind == 'LPAREN':
+        if tok.kind == "LPAREN":
             paren_depth_stack.append(indent_level)
 
         current_line.append(tok)
@@ -509,7 +363,7 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
         # Adjust indent for closing parenthesis at start of line
         closing_count_at_start = 0
         for t in line_toks:
-            if t.kind == 'RPAREN':
+            if t.kind == "RPAREN":
                 closing_count_at_start += 1
             else:
                 break
@@ -522,9 +376,9 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
                     current_indent = max(0, current_indent - 1)
 
         # RETURN and VAR start at 0
-        if first.kind == 'WORD' and first.value in ('VAR', 'RETURN'):
+        if first.kind == "WORD" and first.value in ("VAR", "RETURN"):
             line_indent = 0
-        elif first.kind == 'OPERATOR' and first.value in ('&&', '||'):
+        elif first.kind == "OPERATOR" and first.value in ("&&", "||"):
             # Logical operator continuations are indented 1 level extra for readability
             line_indent = current_indent + 1
         else:
@@ -534,17 +388,21 @@ def _render_multiline(tokens: List[DaxToken]) -> str:
         rendered_lines.append(f"{'    ' * line_indent}{line_str}")
 
         # If line was RETURN, next line indents
-        if first.kind == 'WORD' and first.value == 'RETURN':
+        if first.kind == "WORD" and first.value == "RETURN":
             current_indent = 1
             continue
 
         # If line ended with VAR ... =, next line indents if multiline
-        if any(t.kind == 'WORD' and t.value == 'VAR' for t in line_toks) and line_toks[-1].kind == 'OPERATOR' and line_toks[-1].value == '=':
+        if (
+            any(t.kind == "WORD" and t.value == "VAR" for t in line_toks)
+            and line_toks[-1].kind == "OPERATOR"
+            and line_toks[-1].value == "="
+        ):
             current_indent = 1
 
         # Calculate net change in parentheses
-        open_parens = sum(1 for t in line_toks if t.kind == 'LPAREN')
-        close_parens = sum(1 for t in line_toks if t.kind == 'RPAREN')
+        open_parens = sum(1 for t in line_toks if t.kind == "LPAREN")
+        close_parens = sum(1 for t in line_toks if t.kind == "RPAREN")
         net_parens = open_parens - close_parens
 
         if net_parens > 0:
@@ -561,6 +419,7 @@ def format_dax(
     entity_type: str = "measure",
     table_name: Optional[str] = None,
     parameters_signature: Optional[str] = None,
+    known_udfs: Optional[Iterable[str]] = None,
 ) -> str:
     """Formats a DAX expression according to standard DAX conventions.
 
@@ -570,6 +429,7 @@ def format_dax(
     - entity_type: One of 'measure', 'column'/'calculated_column', 'table'/'calculated_table', or 'function'.
     - table_name: Parent table name (required for calculated columns, optional for measures).
     - parameters_signature: Parameters signature string for user-defined functions.
+    - known_udfs: Optional iterable or mapping of model User-Defined Function names whose casing is preserved.
 
     Returns:
     The cleanly formatted DAX expression with comment stripping, normalized casing,
@@ -587,8 +447,8 @@ def format_dax(
         sig = _format_signature(name, entity_type, table_name, parameters_signature)
         return f"{sig}\nBLANK ()" if sig else "BLANK ()"
 
-    tokens = _tokenize(code)
-    formatted_body = _format_tokens(tokens)
+    tokens = tokenize_dax(code, include_trivia=True, include_comments=False)
+    formatted_body = _format_tokens(tokens, known_udfs=known_udfs)
 
     sig = _format_signature(name, entity_type, table_name, parameters_signature)
     if sig:

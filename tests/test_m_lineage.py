@@ -211,6 +211,59 @@ in
         self.assertEqual(target_node.root_sources[0].source_type, "SQL_SERVER")
         self.assertEqual(target_node.root_sources[0].server, "sql.example.com")
 
+    def test_m_function_ast_detection_and_index_doc_rendering(self):
+        from pbip_doc.docgen.markdown.index import IndexDocBuilder
+
+        raw_queries = {
+            "fxUnparen": {
+                "m_code": "x => x * 2",
+                "is_staging": True,
+            },
+            "fxParen": {
+                "m_code": "(a, b) => a + b",
+                "is_staging": True,
+            },
+            "fxMeta": {
+                "m_code": '(x as number) as number => x * 2 meta [Documentation.Name = "Double"]',
+                "is_staging": True,
+            },
+            "fxLet": {
+                "m_code": "let factor = 2, fn = (x) => x * factor in fn",
+                "is_staging": True,
+            },
+        }
+        resolver = MLineageResolver(raw_queries)
+        for q_name in raw_queries:
+            node = resolver.nodes[q_name]
+            self.assertTrue(node.is_m_function, f"Expected is_m_function=True for {q_name}")
+            self.assertEqual(node.expression_type, "CUSTOM_FUNCTION")
+
+        # Verify IndexDocBuilder relies solely on domain is_m_function (no regex heuristic)
+        model_data = {
+            "model_name": "TestModel",
+            "tables": [],
+            "measures": [],
+            "relationships": [],
+            "expressions": [
+                {
+                    "query_name": "fxUnparen",
+                    "is_staging": True,
+                    "is_m_function": True,
+                    "full_m_expression": "x => x * 2",
+                },
+                {
+                    "query_name": "NotAFunction",
+                    "is_staging": True,
+                    "is_m_function": False,
+                    "full_m_expression": "x => x * 2",
+                },
+            ],
+        }
+        builder = IndexDocBuilder(model_data)
+        md = builder._build_expressions_catalog()
+        self.assertIn("| `fxUnparen` | λ Custom Function M |", md)
+        self.assertIn("| `NotAFunction` | 🔄 Staging Query |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

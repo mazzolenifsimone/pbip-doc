@@ -2,11 +2,12 @@
 
 > **Automated Documentation, Lineage Resolution, and Knowledge Extraction for Microsoft Fabric & Power BI Projects (`.pbip`).**
 
+[![PyPI version](https://img.shields.io/pypi/v/pbip-doc.svg)](https://pypi.org/project/pbip-doc/)
 [![Python](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(standard%20library)-brightgreen.svg)]()
 [![Air-Gap Safe](https://img.shields.io/badge/air--gap-100%25%20offline-success.svg)]()
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)]()
+[![CI Suite](https://github.com/mazzolenifsimone/pbip-doc/actions/workflows/ci.yml/badge.svg)](https://github.com/mazzolenifsimone/pbip-doc/actions/workflows/ci.yml)
 [![Architecture](https://img.shields.io/badge/architecture-Zero--JS%20HTML%20%7C%20RAG--Ready%20MD-blueviolet.svg)](ARCHITECTURE.md)
 
 ![pbip-doc — Docs for people and AI](assets/pbip_doc_banner.jpg)
@@ -83,8 +84,11 @@ Instead of connecting to a live Analysis Services database or launching external
 `pbip-doc` supports standard Python packaging as well as direct execution without installation:
 
 ```bash
-# Option A: Install directly from GitHub (recommended before PyPI release)
+# Option A: Install from PyPI (recommended)
 # Exposes the `pbip-doc` command directly in your PATH
+pip install pbip-doc
+
+# Option B: Install from GitHub or editable mode for development
 pip install git+https://github.com/mazzolenifsimone/pbip-doc.git
 
 # Or clone and install in editable mode locally:
@@ -92,14 +96,11 @@ git clone https://github.com/mazzolenifsimone/pbip-doc.git
 cd pbip-doc
 pip install -e .
 
-# Option B: Clone and run directly without installing (Zero setup)
+# Option C: Clone and run directly without installing (Zero setup)
 git clone https://github.com/mazzolenifsimone/pbip-doc.git
 cd pbip-doc
 python -m pbip_doc --help
 ```
-
-> [!NOTE]
-> Once published on PyPI, standard installation via `pip install pbip-doc` will also be available.
 
 ---
 
@@ -150,10 +151,7 @@ pbip-doc inspect path/to/model
 
 ## 📂 Output Structure & AI Knowledge Base Format
 
-When compiled with `-f both`, `pbip-doc` organizes generated documentation into clean, isolated directories based on execution mode:
-
-### Workspace Mode (Multi-Model / Multi-Report or `--workspace`)
-Used when pointing `docgen` to a directory containing multiple PBIP models/reports, or when forcing `--workspace`:
+When compiled with `-f both`, `pbip-doc` always generates a unified **Workspace** structure (whether documenting a single PBIP project, a standalone `model.bim`, a pre-extracted canonical JSON, or an enterprise multi-model repository):
 
 ```text
 docs/
@@ -175,31 +173,6 @@ docs/
     └── reports/<ReportName>/     │   Report overview (README.md) & visuals/*.md (visuals/assets/*.svg)
 ```
 
-### Single-Model Mode (Standalone Model / PBIP Solution)
-Used when executing `docgen` on a single semantic model or individual PBIP solution folder without `--workspace`:
-
-```text
-docs/
-├── html/                         ◄── Human Documentation (Open in any browser)
-│   ├── index.html                │   Model dashboard & interactive navigation
-│   ├── assets/style.css          │   Standalone CSS (Zero external network calls)
-│   ├── tables/*.html             │   Individual table data dictionaries
-│   ├── measures/**/*.html        │   DAX measures with dependency cards & visual callouts
-│   ├── functions/*.html          │   DAX User-Defined Functions (UDFs) & parameter specs
-│   ├── etl/*.html                │   Power Query M lineage & expression documentation
-│   ├── diagrams/*.svg            │   Star/Snowflake & focal relationship SVG diagrams
-│   └── visuals/                  │   Associated report pages & visuals/assets/*.svg (if present)
-│
-└── markdown/                     ◄── AI Knowledge Base (Ingest into Vector DB / LLM)
-    ├── <ModelName>.md            │   Model overview with architecture & metrics
-    ├── tables/*.md               │   Table schemas and column metadata
-    ├── measures/**/*.md          │   DAX formulas with calculation depth metadata
-    ├── functions/*.md            │   DAX User-Defined Functions (UDFs) & parameter specs
-    ├── etl/*.md                  │   Power Query M scripts & upstream dependencies
-    ├── diagrams/*.svg            │   Star/Snowflake & focal relationship SVG diagrams
-    └── visuals/                  │   Report pages (*.md) & SVG mini-maps in assets/ (if present)
-```
-
 ### Sample Machine-Readable YAML Frontmatter (Measure)
 
 YAML frontmatter is **enabled by default in generated Markdown files** (can be omitted with `--no-frontmatter`) and is **not included in HTML files**. This allows vector chunkers (Azure AI Search, Pinecone, Qdrant, Chroma) to index semantic attributes as metadata filters:
@@ -213,14 +186,12 @@ doc_type: dax_measure
 table_name: Orders
 calculation_depth: 2
 is_base_measure: false
-direct_dependencies: [Total Revenue, Total Cost]
-all_upstream_dependencies: [Total Revenue, Total Cost]
+direct_dependencies_count: 2
+upstream_dependencies_count: 2
+referenced_functions_count: 0
 downstream_measures_count: 1
-downstream_measures: [Regional Performance Index]
-referenced_tables: [Orders]
-referenced_columns:
-  - "Orders[GrossAmount]"
-  - "Orders[TaxRate]"
+referenced_tables_count: 1
+referenced_columns_count: 2
 tags:
   - semantic_model
   - dax_measure
@@ -249,7 +220,7 @@ Command | Description
 `inspect` (alias: `scan`) | Outputs a detailed ASCII summary of model topology, data sources, and DAX DAG depths in the terminal.
 `report-extract` | Parses a PBIP `*.Report` folder and exports its visual catalog as JSON.
 `report-inspect` | Prints a summary of report pages, visuals, spatial zones, and calculation contexts.
-`config` | Displays current defaults (`--show`) or initializes a custom `pbip_doc.config.json` (`--init`).
+`config` | Displays current defaults (`--show`) or initializes a custom `pbip_doc.config.json` (`--init`; use `--force` to overwrite an existing file).
 
 ---
 
@@ -264,18 +235,16 @@ Flag | Type / Choices | Default | Description
 `-f, --format` | `markdown` \| `html` \| `both` | `html` | Output format to generate.
 `--html-extension` | String | `html` | File extension for HTML pages (e.g. `html`, `aspx` for SharePoint Online browsing compatibility, or any custom extension).
 `--project-name` | String | *Auto-detected* | Custom project name override for frontmatter metadata and headers.
-`--workspace` | Flag | *Auto-detected* | Explicitly forces multi-artifact workspace catalog layout.
 
 #### 2. Scope & Inclusion Filters
 Flag | Type / Choices | Default | Description
 :--- | :---: | :---: | :---
-`--no-model, --no-models` | Flag | `False` | Excludes semantic model documentation (tables, measures, functions, model overview).
-`--no-report, --no-reports` | Flag | `False` | Excludes report presentation documentation (pages, visuals, report overview).
-`--no-dataflow, --no-dataflows` | Flag | `False` | Excludes Power Query ETL documentation (shared queries, expressions, dataflow overview).
-`--no-visuals` | Flag | `False` | Excludes visual-level page documentation.
-`--no-visual-svg-maps`| Flag | `False` | Disables rendering of scaled visual SVG layout mini-maps.
+`--no-read-models` | Flag | `False` | Ingestion Scope: skips scanning and ingesting semantic models into the knowledge graph.
+`--no-read-reports` | Flag | `False` | Ingestion Scope: skips scanning and ingesting reports into the knowledge graph.
+`--no-model, --no-models` | Flag | `False` | Publication Scope: excludes semantic model documentation (tables, measures, functions, model overview).
+`--no-report, --no-reports` | Flag | `False` | Publication Scope: excludes report presentation documentation (pages, visuals, report overview).
+`--no-etl` | Flag | `False` | Publication Scope: excludes Power Query ETL documentation (shared queries, expressions, ETL overview).
 `--no-frontmatter` | Flag | `False` | Omits YAML frontmatter at the top of markdown documents.
-`--no-m-code` | Flag | `False` | Omits raw Power Query M code snippets from table documents.
 `--include-auto-tables`| Flag | `False` | Includes Power BI internal auto-generated date/time tables.
 `--include-inherited-entities`| Flag | `False` | Generates dedicated pages for inherited entities and remote measures.
 `--exclude-tables` | Comma-separated | `None` | Comma-delimited list of table names to exclude from documentation.
@@ -285,20 +254,15 @@ Flag | Type / Choices | Default | Description
 :--- | :---: | :---: | :---
 `--theme` | `auto` \| `light` \| `dark` | `auto` | Color theme for the HTML portal (`auto` respects OS `prefers-color-scheme: dark`).
 `--html-title` | String | *Auto-detected* | Custom title text displayed in the HTML portal header.
-`--sidebar-icon` | Preset \| Path \| Inline SVG / Data-URI | `default` | Custom icon for HTML sidebar header: `'default'` (`pbip_doc_logo_large.svg`), presets (`pbip_doc_logo`, `cube`, `database`, `barchart`, `fabric`, `catalog`), path to `.svg`/`.png`, inline `<svg>`/`<img>`, or `Data-URI`.
+`--sidebar-icon` | Preset \| Path \| Inline SVG / Data-URI | `default` | Custom icon for HTML sidebar header: `'default'` (`pbip_doc_logo_large.svg`), preset name (`pbip_doc_logo`, `cube`, `database`, `barchart`, `fabric`, `catalog`), path to `.svg`/`.png`/`.jpg`/`.webp`/`.gif` file, inline `<svg>`/`<img>` snippet, or `Data-URI`.
 `--no-diagrams, --no-relationship-diagrams` | Flag | `False` | Disables generation of SVG topological relationship diagrams.
+`--max-global-diagram-tables` | Integer | `40` | Maximum tables in the global Star Schema SVG diagram before omitting it in favor of focused Star Cluster views only (`0` always omits global diagram; `< 0` disables limit).
 `--workspace-grouping`| `folder` \| `flat` | `folder` | Catalog organization: `folder` (by directory) or `flat` (by artifact type).
 `--workspace-folder-depth`| Integer | `1` | Subdirectory depth level when `workspace-grouping` is set to `folder`.
 
-#### 4. Custom Paths & Remote Linking
+#### 4. Remote Linking
 Flag | Type / Choices | Default | Description
 :--- | :---: | :---: | :---
-`--tables-dir` | String | `tables` | Subdirectory name for table documentation.
-`--measures-dir` | String | `measures` | Subdirectory name for measure documentation.
-`--functions-dir` | String | `functions` | Subdirectory name for DAX UDF documentation.
-`--visuals-dir` | String | `visuals` | Subdirectory name for report page documentation.
-`--report-path` | Path | `None` | Explicit path to an associated `*.Report` folder or `report.json`.
-`--report-dataset-name` | String | `None` | Override target semantic model name for report visual links when bound to an external dataset.
 `--base-doc-url, --base-doc-path` | URL / Path | `None` | Base URL or path used to prefix internal documentation hyperlinks.
 `--external-docs-base-url, --external-docs-base-path`| URL / Path | `None` | Base URL or path for cross-linking remote/external semantic models.
 `--external-doc-path NAME=URL`| String (Repeated) | `None` | Explicit URL or directory path for a specific upstream external model (overrides `--external-docs-base-url`).
@@ -314,9 +278,43 @@ Flag | Type / Choices | Default | Description
 
 ---
 
-## ⚙️ Configuration File Example (`pbip_doc.config.json`)
+## ⚙️ Configuration File Reference (`pbip_doc.config.json`)
 
-To standardize settings across your team or CI/CD pipelines, place a `pbip_doc.config.json` file in your repository root or target directory (run `pbip-doc config --show` to inspect all supported keys):
+To standardize settings across your team or CI/CD pipelines, place a `pbip_doc.config.json` file in your repository root or target directory (run `pbip-doc config --init` to generate a template or `pbip-doc config --show` to inspect resolved values).
+
+`DocGenConfig` exposes **27 orthogonal configuration parameters**:
+
+Key | Type | Default | Description
+:--- | :---: | :---: | :---
+`read_models` | `bool` | `true` | Scan and ingest semantic models into the knowledge graph.
+`read_reports` | `bool` | `true` | Scan and ingest reports into the knowledge graph.
+`include_models` | `bool` | `true` | Publish semantic model documentation (overview, tables, measures, UDF functions).
+`include_reports` | `bool` | `true` | Publish report presentation documentation (overview, visual pages, filters).
+`include_etl` | `bool` | `true` | Publish Power Query ETL documentation (shared queries, expressions, ETL overview).
+`exclude_auto_date_tables` | `bool` | `true` | Exclude Power BI auto-generated date tables (`LocalDateTable_*`, `DateTableTemplate_*`).
+`excluded_tables` | `list[str]` | `[]` | Explicit list of table names to exclude.
+`excluded_table_patterns` | `list[str]` | `["^LocalDateTable_.*", "^DateTableTemplate_.*", "^LocalDateTable\\b.*"]` | Regex patterns for table names to exclude from documentation.
+`include_inherited_entities` | `bool` | `false` | Generate standalone pages for inherited entities (`partition = entity`) and external measures.
+`include_yaml_frontmatter` | `bool` | `true` | Include structured YAML frontmatter at the top of generated Markdown documents.
+`layout_config` | `dict \| str \| null` | `null` | Inline 3-level Layout-as-Code configuration dictionary or file path (`Document -> Tab -> Block -> Functions`).
+`layout_config_path` | `str \| null` | `null` | Optional path to external layout configuration JSON file.
+`output_dir` | `str` | `"docs"` | Target directory where documentation files are written.
+`output_format` | `str` | `"html"` | Documentation format to emit (`"markdown"`, `"html"`, or `"both"`).
+`html_extension` | `str` | `"html"` | File extension for HTML pages (e.g. `"html"` or `"aspx"` for SharePoint compatibility).
+`html_theme` | `str` | `"auto"` | Default theme for HTML documentation portal (`"auto"`, `"light"`, or `"dark"`).
+`html_title` | `str \| null` | `null` | Optional custom header title for HTML documentation portal.
+`sidebar_icon` | `str \| null` | `"default"` | Custom icon for HTML sidebar header (`"default"`, preset name, path to `.svg`/`.png`/`.jpg`/`.webp`/`.gif` file, inline `<svg>`/`<img>` snippet, or `Data-URI`).
+`include_relationship_diagrams` | `bool` | `true` | Generate responsive SVG relationship diagrams in the portal.
+`max_global_diagram_tables` | `int` | `40` | Maximum tables in the global Star Schema SVG diagram before omitting it in favor of focused Star Cluster views only (`0` always omits; `< 0` disables limit).
+`workspace_grouping` | `str` | `"folder"` | Grouping strategy for Workspace Catalog and Sidebar (`"folder"` or `"flat"`).
+`workspace_folder_depth` | `int` | `1` | Directory depth level when `workspace_grouping` is `"folder"`.
+`project_name` | `str \| null` | `null` | Explicit PBIP project name override for frontmatter indexing and portal titling.
+`base_doc_url` | `str \| null` | `null` | Base URL or path for the documentation currently being generated.
+`external_docs_base_url` | `str \| null` | `null` | Base URL or path containing documentation for external models (`<url>/<model_name>/`).
+`external_doc_paths` | `dict[str, str]` | `{}` | Mapping of specific external model names to their documentation base URLs/paths.
+`overrides` | `dict[str, dict]` | `{}` | Scoped configuration overrides keyed by relative artifact path, glob pattern, or artifact name.
+
+### Example `pbip_doc.config.json`
 
 ```json
 {

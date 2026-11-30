@@ -3,11 +3,14 @@ Unit tests for pbip_doc package.
 Vanilla Python unittest suite.
 """
 
+import contextlib
+import io
 import unittest
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, Any
 
@@ -21,7 +24,7 @@ from pbip_doc.measure_analyzer import MeasureDependencyResolver
 from pbip_doc.model_schema import PBIPSemanticModel, TableDefinition, ColumnDefinition, RelationshipDefinition, MeasureDefinition, FunctionDefinition, TableRole, TableRoleClassification
 from pbip_doc.report_schema import PBIPReportModel, PageDefinition, VisualDefinition, CalculationContext, EvaluatedMetric
 from pbip_doc.docgen import MarkdownDocGenerator, DocGenConfig
-from pbip_doc.docgen.function_doc import FunctionDocBuilder
+from pbip_doc.docgen.markdown.function import FunctionDocBuilder
 
 
 class TestMarkdownDocGenerator(unittest.TestCase):
@@ -64,11 +67,11 @@ class TestMarkdownDocGenerator(unittest.TestCase):
         generator = MarkdownDocGenerator()
         docs = generator.generate_all_documents(sample_model)
 
-        self.assertIn("TestModel.md", docs)
+        self.assertIn("README.md", docs)
         self.assertIn("tables/FactOrders.md", docs)
         self.assertIn("measures/FactOrders/Total_Sales.md", docs)
 
-        self.assertIn("pbip_project: TestModel", docs["TestModel.md"])
+        self.assertIn("pbip_project: TestModel", docs["README.md"])
 
         fact_doc = docs["tables/FactOrders.md"]
         self.assertTrue(fact_doc.startswith("---"))
@@ -90,8 +93,21 @@ class TestMarkdownDocGenerator(unittest.TestCase):
         self.assertIn("SUM ( FactOrders[Amount] )", measure_doc)
         self.assertNotIn("## Semantic Context for AI & RAG", measure_doc)
 
-        # Opt-in RAG hints validation
-        generator_rag = MarkdownDocGenerator(DocGenConfig(include_measure_rag_hints=True))
+        # Opt-in RAG hints validation via layout_config
+        cfg_rag = DocGenConfig(
+            layout_config={
+                "measure": {
+                    "tabs": [
+                        {
+                            "id": "tab-rag",
+                            "label": "AI & RAG",
+                            "blocks": [{"id": "rag_block", "functions": ["rag"]}],
+                        }
+                    ]
+                }
+            }
+        )
+        generator_rag = MarkdownDocGenerator(cfg_rag)
         docs_rag = generator_rag.generate_all_documents(sample_model)
         self.assertIn("## Semantic Context for AI & RAG", docs_rag["measures/FactOrders/Total_Sales.md"])
 
@@ -387,14 +403,24 @@ class TestStarSchemaAndOutriggers(unittest.TestCase):
         self.assertIn("CustomerStatus", tx_table.reachable_lookup_tables)
 
     def test_scd_mapping_bridge_table(self):
-        # DimA[sk] --N:1-> [sk] BridgeAB [id] --1:N--> FactB[id]
+        # SCD / Key-Mapping Bridge: FactPrimary[sk] --N:1 (Single)-> DimA[sk] --N:1 (Both)-> BridgeAB[id] <-N:1 (Single)-- FactB[id]
         tables = [
+            TableDefinition(
+                name="FactPrimary",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="sk", data_type="int64"),
+                    ColumnDefinition(name="Revenue", data_type="decimal"),
+                ],
+            ),
             TableDefinition(
                 name="DimA",
                 role=TableRole.UNKNOWN,
                 classification_reasoning=None,
                 columns=[
                     ColumnDefinition(name="sk", data_type="int64", is_key=True),
+                    ColumnDefinition(name="id", data_type="int64"),
                     ColumnDefinition(name="Name", data_type="string"),
                     ColumnDefinition(name="VersionLabel", data_type="string"),
                 ],
@@ -404,8 +430,8 @@ class TestStarSchemaAndOutriggers(unittest.TestCase):
                 role=TableRole.UNKNOWN,
                 classification_reasoning=None,
                 columns=[
-                    ColumnDefinition(name="sk", data_type="int64", is_key=True),
                     ColumnDefinition(name="id", data_type="int64", is_key=True),
+                    ColumnDefinition(name="BridgeAttr", data_type="string"),
                 ],
             ),
             TableDefinition(
@@ -419,15 +445,25 @@ class TestStarSchemaAndOutriggers(unittest.TestCase):
             ),
         ]
 
-        # DimA[sk] is Many, BridgeAB[sk] is One (with crossFilter: Both)
-        # FactB[id] is Many, BridgeAB[id] is One
+        # FactPrimary[sk] is Many, DimA[sk] is One (Single)
+        # DimA[id] is Many, BridgeAB[id] is One (Both)
+        # FactB[id] is Many, BridgeAB[id] is One (Single)
         relationships = [
+            RelationshipDefinition(
+                id="rel_factprimary_dima",
+                from_table="FactPrimary",
+                from_column="sk",
+                to_table="DimA",
+                to_column="sk",
+                cardinality="1:N",
+                cross_filtering_behavior="Single",
+            ),
             RelationshipDefinition(
                 id="rel_dima_bridge",
                 from_table="DimA",
-                from_column="sk",
+                from_column="id",
                 to_table="BridgeAB",
-                to_column="sk",
+                to_column="id",
                 cardinality="1:N",
                 cross_filtering_behavior="Both",
             ),
@@ -449,13 +485,16 @@ class TestStarSchemaAndOutriggers(unittest.TestCase):
         dima = next(t for t in tables if t.name == "DimA")
         bridge = next(t for t in tables if t.name == "BridgeAB")
         factb = next(t for t in tables if t.name == "FactB")
+        fact_prim = next(t for t in tables if t.name == "FactPrimary")
 
         self.assertEqual(bridge.role, TableRole.BRIDGE)
         self.assertEqual(factb.role, TableRole.FACT)
+        self.assertEqual(fact_prim.role, TableRole.FACT)
         self.assertEqual(dima.role, TableRole.DIMENSION)
 
         self.assertIn("BridgeAB", topology.bridge_tables)
         self.assertIn("FactB", topology.fact_tables)
+        self.assertIn("FactPrimary", topology.fact_tables)
         self.assertIn("DimA", topology.dimension_tables)
         self.assertIn("DimA", factb.connected_dimensions)
 
@@ -780,6 +819,284 @@ class TestStarSchemaAndOutriggers(unittest.TestCase):
         self.assertEqual(cust.role, TableRole.DIMENSION)
         self.assertNotIn("DimStatus", topology.bridge_tables)
         self.assertNotIn("DimCustomerCompact", topology.bridge_tables)
+
+    def test_dim_to_dim_bridge_table_step35(self):
+        """DEV-062: DimA *<->1 Bridge 1->* DimB (via bothDirections) is classified as BRIDGE."""
+        tables = [
+            TableDefinition(
+                name="FactSales",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimAKey", data_type="int64"), ColumnDefinition(name="Sales", data_type="decimal")],
+            ),
+            TableDefinition(
+                name="FactOrders",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimBKey", data_type="int64"), ColumnDefinition(name="Qty", data_type="int64")],
+            ),
+            TableDefinition(
+                name="DimA",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimAKey", data_type="int64", is_key=True), ColumnDefinition(name="LinkKey", data_type="int64")],
+            ),
+            TableDefinition(
+                name="DimB",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimBKey", data_type="int64", is_key=True), ColumnDefinition(name="LinkKey", data_type="int64")],
+            ),
+            TableDefinition(
+                name="BridgeAB",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="LinkKey", data_type="int64", is_key=True),
+                    ColumnDefinition(name="ExtraAttr1", data_type="string"),
+                    ColumnDefinition(name="ExtraAttr2", data_type="string"),
+                    ColumnDefinition(name="ExtraAttr3", data_type="string"),
+                    ColumnDefinition(name="ExtraAttr4", data_type="decimal"),
+                ],
+            ),
+        ]
+        relationships = [
+            RelationshipDefinition(id="r1", from_table="FactSales", from_column="DimAKey", to_table="DimA", to_column="DimAKey", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r2", from_table="FactOrders", from_column="DimBKey", to_table="DimB", to_column="DimBKey", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r3", from_table="DimA", from_column="LinkKey", to_table="BridgeAB", to_column="LinkKey", cardinality="1:N", cross_filtering_behavior="bothDirections"),
+            RelationshipDefinition(id="r4", from_table="DimB", from_column="LinkKey", to_table="BridgeAB", to_column="LinkKey", cardinality="1:N", cross_filtering_behavior="Single"),
+        ]
+        resolver = StarSchemaResolver(tables, relationships)
+        resolver.classify_tables()
+        topology = resolver.resolve_topology_and_snowflakes()
+
+        bridge = next(t for t in tables if t.name == "BridgeAB")
+        dima = next(t for t in tables if t.name == "DimA")
+        dimb = next(t for t in tables if t.name == "DimB")
+        self.assertEqual(bridge.role, TableRole.BRIDGE)
+        self.assertEqual(bridge.classification_reasoning.confidence_score, 0.95)
+        self.assertIn("Bridge Table (Secondary Key / Dim-to-Dim)", bridge.classification_reasoning.criteria_matched[0])
+        self.assertEqual(dima.role, TableRole.DIMENSION)
+        self.assertEqual(dimb.role, TableRole.DIMENSION)
+        self.assertIn("BridgeAB", topology.bridge_tables)
+
+    def test_scd_bridge_with_both_directions_tmdl(self):
+        """DEV-062: Dim *-bidir> 1 Bridge 1->* Fact using TMDL bothDirections with rich payload."""
+        tables = [
+            TableDefinition(
+                name="FactPrimary",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimSK", data_type="int64"), ColumnDefinition(name="Revenue", data_type="decimal")],
+            ),
+            TableDefinition(
+                name="DimCustomerSCD",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimSK", data_type="int64", is_key=True), ColumnDefinition(name="CustomerBK", data_type="int64")],
+            ),
+            TableDefinition(
+                name="BridgeCustomerKey",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="CustomerBK", data_type="int64", is_key=True),
+                    ColumnDefinition(name="Segment", data_type="string"),
+                    ColumnDefinition(name="Tier", data_type="string"),
+                    ColumnDefinition(name="Region", data_type="string"),
+                    ColumnDefinition(name="Weight", data_type="decimal"),
+                ],
+            ),
+            TableDefinition(
+                name="FactSecondary",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="CustomerBK", data_type="int64"), ColumnDefinition(name="Budget", data_type="decimal")],
+            ),
+        ]
+        relationships = [
+            RelationshipDefinition(id="r_p", from_table="FactPrimary", from_column="DimSK", to_table="DimCustomerSCD", to_column="DimSK", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r_d_b", from_table="DimCustomerSCD", from_column="CustomerBK", to_table="BridgeCustomerKey", to_column="CustomerBK", cardinality="1:N", cross_filtering_behavior="bothDirections"),
+            RelationshipDefinition(id="r_f_b", from_table="FactSecondary", from_column="CustomerBK", to_table="BridgeCustomerKey", to_column="CustomerBK", cardinality="1:N", cross_filtering_behavior="Single"),
+        ]
+        resolver = StarSchemaResolver(tables, relationships)
+        resolver.classify_tables()
+
+        self.assertEqual(next(t for t in tables if t.name == "BridgeCustomerKey").role, TableRole.BRIDGE)
+        self.assertEqual(next(t for t in tables if t.name == "DimCustomerSCD").role, TableRole.DIMENSION)
+        self.assertEqual(next(t for t in tables if t.name == "FactPrimary").role, TableRole.FACT)
+        self.assertEqual(next(t for t in tables if t.name == "FactSecondary").role, TableRole.FACT)
+
+    def test_galaxy_conformed_dimension_not_classified_as_bridge(self):
+        """DEV-062: Galaxy architecture FactA *<->1 Dim 1->* FactB must classify Dim as DIMENSION, not BRIDGE."""
+        tables = [
+            TableDefinition(
+                name="FactA",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimKey", data_type="int64"), ColumnDefinition(name="AmountA", data_type="decimal")],
+            ),
+            TableDefinition(
+                name="FactB",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimKey", data_type="int64"), ColumnDefinition(name="AmountB", data_type="decimal")],
+            ),
+            TableDefinition(
+                name="DimConformed",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="DimKey", data_type="int64", is_key=True), ColumnDefinition(name="DimName", data_type="string")],
+            ),
+        ]
+        relationships = [
+            RelationshipDefinition(id="r_a", from_table="FactA", from_column="DimKey", to_table="DimConformed", to_column="DimKey", cardinality="1:N", cross_filtering_behavior="bothDirections"),
+            RelationshipDefinition(id="r_b", from_table="FactB", from_column="DimKey", to_table="DimConformed", to_column="DimKey", cardinality="1:N", cross_filtering_behavior="Single"),
+        ]
+        resolver = StarSchemaResolver(tables, relationships)
+        resolver.classify_tables()
+        topology = resolver.resolve_topology_and_snowflakes()
+
+        self.assertEqual(next(t for t in tables if t.name == "FactA").role, TableRole.FACT)
+        self.assertEqual(next(t for t in tables if t.name == "FactB").role, TableRole.FACT)
+        self.assertEqual(next(t for t in tables if t.name == "DimConformed").role, TableRole.DIMENSION)
+        self.assertNotIn("DimConformed", topology.bridge_tables)
+        self.assertIn("DimConformed", topology.dimension_tables)
+
+    def test_galaxy_factless_pure_topology(self):
+        """DEV-079: Galaxy architecture with Factless FactA (0 numeric measure cols) *-Both-> DimConformed <-Single-* FactB."""
+        tables = [
+            TableDefinition(
+                name="FactA",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="DimKey", data_type="int64"),
+                    ColumnDefinition(name="EventName", data_type="string"),
+                    ColumnDefinition(name="StatusDescription", data_type="string"),
+                ],
+            ),
+            TableDefinition(
+                name="FactB",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="DimKey", data_type="int64"),
+                    ColumnDefinition(name="AmountB", data_type="decimal"),
+                ],
+            ),
+            TableDefinition(
+                name="DimConformed",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="DimKey", data_type="int64", is_key=True),
+                    ColumnDefinition(name="DimName", data_type="string"),
+                ],
+            ),
+        ]
+        relationships = [
+            RelationshipDefinition(
+                id="r_a",
+                from_table="FactA",
+                from_column="DimKey",
+                to_table="DimConformed",
+                to_column="DimKey",
+                cardinality="1:N",
+                cross_filtering_behavior="bothDirections",
+            ),
+            RelationshipDefinition(
+                id="r_b",
+                from_table="FactB",
+                from_column="DimKey",
+                to_table="DimConformed",
+                to_column="DimKey",
+                cardinality="1:N",
+                cross_filtering_behavior="Single",
+            ),
+        ]
+        resolver = StarSchemaResolver(tables, relationships)
+        resolver.classify_tables()
+        topology = resolver.resolve_topology_and_snowflakes()
+
+        fact_a = next(t for t in tables if t.name == "FactA")
+        fact_b = next(t for t in tables if t.name == "FactB")
+        dim = next(t for t in tables if t.name == "DimConformed")
+
+        self.assertEqual(fact_a.role, TableRole.FACT)
+        self.assertIsNotNone(fact_a.classification_reasoning)
+        self.assertGreaterEqual(fact_a.classification_reasoning.confidence_score, 0.9)
+
+        self.assertEqual(fact_b.role, TableRole.FACT)
+        self.assertIsNotNone(fact_b.classification_reasoning)
+        self.assertGreaterEqual(fact_b.classification_reasoning.confidence_score, 0.9)
+
+        self.assertEqual(dim.role, TableRole.DIMENSION)
+        self.assertNotIn("DimConformed", topology.bridge_tables)
+        self.assertIn("DimConformed", topology.dimension_tables)
+
+    def test_unmarked_calendar_dax_table_not_classified_as_date_dimension(self):
+        """DEV-062: CalculatedTable with CALENDARAUTO() but without Time Intelligence metadata is PARAMETER_UTILITY."""
+        tbl = TableDefinition(
+            name="UnmarkedCalcDates",
+            role=TableRole.UNKNOWN,
+            classification_reasoning=None,
+            source_type="CalculatedTable",
+            expression="CALENDARAUTO()",
+            data_category=None,
+            columns=[ColumnDefinition(name="Date", data_type="dateTime")],
+        )
+        resolver = StarSchemaResolver([tbl], [])
+        resolver.classify_tables()
+        self.assertEqual(tbl.role, TableRole.PARAMETER_UTILITY)
+
+    def test_fact_with_bidirectional_one_to_one_not_classified_as_bridge(self):
+        """DEV-062: A Fact table with Single 1:N FKs to dimensions and a 1:1 bothDirections rel remains FACT."""
+        tables = [
+            TableDefinition(
+                name="Sales",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="CustomerKey", data_type="int64"),
+                    ColumnDefinition(name="ProductKey", data_type="int64"),
+                    ColumnDefinition(name="SalesOrderLineKey", data_type="int64"),
+                    ColumnDefinition(name="SalesAmount", data_type="decimal"),
+                ],
+            ),
+            TableDefinition(
+                name="Customer",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="CustomerKey", data_type="int64", is_key=True)],
+            ),
+            TableDefinition(
+                name="Product",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[ColumnDefinition(name="ProductKey", data_type="int64", is_key=True)],
+            ),
+            TableDefinition(
+                name="Sales Order",
+                role=TableRole.UNKNOWN,
+                classification_reasoning=None,
+                columns=[
+                    ColumnDefinition(name="SalesOrderLineKey", data_type="int64", is_key=True),
+                    ColumnDefinition(name="OrderNumber", data_type="string"),
+                ],
+            ),
+        ]
+        relationships = [
+            RelationshipDefinition(id="r1", from_table="Sales", from_column="CustomerKey", to_table="Customer", to_column="CustomerKey", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r2", from_table="Sales", from_column="ProductKey", to_table="Product", to_column="ProductKey", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r3", from_table="Sales Order", from_column="SalesOrderLineKey", to_table="Sales", to_column="SalesOrderLineKey", cardinality="1:1", cross_filtering_behavior="bothDirections"),
+        ]
+        resolver = StarSchemaResolver(tables, relationships)
+        resolver.classify_tables()
+
+        self.assertEqual(next(t for t in tables if t.name == "Sales").role, TableRole.FACT)
+        self.assertEqual(next(t for t in tables if t.name == "Customer").role, TableRole.DIMENSION)
+        self.assertEqual(next(t for t in tables if t.name == "Product").role, TableRole.DIMENSION)
 
 
 class TestMeasureDAG(unittest.TestCase):
@@ -1219,6 +1536,126 @@ relationship rel1
         self.assertEqual(r.cardinality, "1:N")
         self.assertEqual(r.cross_filtering_behavior, "both")
 
+    def test_tmdl_from_cardinality_one_omitted_to_cardinality_defaults_to_1_1(self):
+        """DEV-065: In TMDL, fromCardinality: one with omitted toCardinality defaults to 1:1."""
+        tmdl_content = """
+relationship 29b21f6a-77ef-4b3b-a0c0-e4111f87627b
+\tcrossFilteringBehavior: bothDirections
+\tfromCardinality: one
+\tfromColumn: 'Sales Order'.SalesOrderLineKey
+\ttoColumn: Sales.SalesOrderLineKey
+"""
+        parser = PBIPParser()
+        rels = parser._parse_tmdl_relationships(tmdl_content)
+        self.assertEqual(len(rels), 1)
+        r = rels[0]
+        self.assertEqual(r.cardinality, "1:1")
+        self.assertEqual(r.from_table, "Sales Order")
+        self.assertEqual(r.to_table, "Sales")
+        self.assertEqual(r.cross_filtering_behavior, "bothDirections")
+
+    def test_tmdl_to_cardinality_many_omitted_from_cardinality_defaults_to_n_n(self):
+        """DEV-078: In TMDL, toCardinality: many with omitted fromCardinality defaults to many:many (N:N) without swapping."""
+        tmdl_content = """
+relationship rel_m2m_default_from
+\ttoCardinality: many
+\tfromColumn: BridgeTable.Key
+\ttoColumn: TargetDim.Key
+\tcrossFilteringBehavior: bothDirections
+"""
+        parser = PBIPParser()
+        rels = parser._parse_tmdl_relationships(tmdl_content)
+        self.assertEqual(len(rels), 1)
+        r = rels[0]
+        self.assertEqual(r.cardinality, "N:N")
+        self.assertEqual(r.from_table, "BridgeTable")
+        self.assertEqual(r.to_table, "TargetDim")
+        self.assertEqual(r.cross_filtering_behavior, "bothDirections")
+
+    def test_bim_relationship_cardinality_defaults_aligned_with_tmdl(self):
+        """DEV-078: BIM TMSL relationship parsing aligns with TMDL defaults (fromCardinality->many, toCardinality->one)."""
+        bim_data = {
+            "model": {
+                "tables": [
+                    {"name": "A", "columns": [{"name": "Id", "dataType": "int64"}]},
+                    {"name": "B", "columns": [{"name": "Id", "dataType": "int64"}]},
+                    {"name": "C", "columns": [{"name": "Id", "dataType": "int64"}]},
+                    {"name": "D", "columns": [{"name": "Id", "dataType": "int64"}]},
+                ],
+                "relationships": [
+                    {
+                        "name": "r_one_default_to",
+                        "fromTable": "A",
+                        "fromColumn": "Id",
+                        "toTable": "B",
+                        "toColumn": "Id",
+                        "fromCardinality": "one",
+                    },
+                    {
+                        "name": "r_default_from_many",
+                        "fromTable": "B",
+                        "fromColumn": "Id",
+                        "toTable": "C",
+                        "toColumn": "Id",
+                        "toCardinality": "many",
+                    },
+                    {
+                        "name": "r_one_to_many_swap",
+                        "fromTable": "C",
+                        "fromColumn": "Id",
+                        "toTable": "D",
+                        "toColumn": "Id",
+                        "fromCardinality": "one",
+                        "toCardinality": "many",
+                    },
+                ],
+            }
+        }
+        model = PBIPParser().parse_bim_dict(bim_data)
+        rels = {r.id: r for r in model.relationships}
+
+        self.assertEqual(rels["r_one_default_to"].cardinality, "1:1")
+        self.assertEqual(rels["r_one_default_to"].from_table, "A")
+        self.assertEqual(rels["r_one_default_to"].to_table, "B")
+
+        self.assertEqual(rels["r_default_from_many"].cardinality, "N:N")
+        self.assertEqual(rels["r_default_from_many"].from_table, "B")
+        self.assertEqual(rels["r_default_from_many"].to_table, "C")
+
+        self.assertEqual(rels["r_one_to_many_swap"].cardinality, "1:N")
+        self.assertEqual(rels["r_one_to_many_swap"].from_table, "D")
+        self.assertEqual(rels["r_one_to_many_swap"].to_table, "C")
+
+    def test_adventureworks_sales_fact_and_1_1_classification(self):
+        """DEV-065: Fact with multiple 1:N FKs and a 1:1 (or single bidi) remains FACT, and real AdventureWorks_Sales classifies Sales as FACT."""
+        # 1. Synthetic test: Fact with 2 Single FKs + 1 single bidirectional FK -> still FACT (not Pattern A BRIDGE)
+        tables = [
+            TableDefinition(name="Sales", role=TableRole.UNKNOWN, classification_reasoning=None, columns=[ColumnDefinition(name="SalesAmount", data_type="decimal")]),
+            TableDefinition(name="Customer", role=TableRole.UNKNOWN, classification_reasoning=None, columns=[ColumnDefinition(name="CustomerKey", data_type="int64", is_key=True)]),
+            TableDefinition(name="Product", role=TableRole.UNKNOWN, classification_reasoning=None, columns=[ColumnDefinition(name="ProductKey", data_type="int64", is_key=True)]),
+            TableDefinition(name="Sales Order", role=TableRole.UNKNOWN, classification_reasoning=None, columns=[ColumnDefinition(name="SalesOrderLineKey", data_type="int64", is_key=True)]),
+        ]
+        rels = [
+            RelationshipDefinition(id="r1", from_table="Sales", from_column="CustomerKey", to_table="Customer", to_column="CustomerKey", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r2", from_table="Sales", from_column="ProductKey", to_table="Product", to_column="ProductKey", cardinality="1:N", cross_filtering_behavior="Single"),
+            RelationshipDefinition(id="r3", from_table="Sales", from_column="SalesOrderLineKey", to_table="Sales Order", to_column="SalesOrderLineKey", cardinality="1:N", cross_filtering_behavior="bothDirections"),
+        ]
+        resolver = StarSchemaResolver(tables, rels)
+        resolver.classify_tables()
+        self.assertEqual(next(t for t in tables if t.name == "Sales").role, TableRole.FACT)
+
+        # 2. Real AdventureWorks_Sales corpus check (if present in workspace)
+        aw_path = Path(__file__).resolve().parent.parent.parent / "moresamples" / "AdventureWorks_Sales" / "AdventureWorks Sales.SemanticModel"
+        if aw_path.exists():
+            model = PBIPParser(DocGenConfig()).parse(str(aw_path))
+            role_by_name = {t.name: t.role for t in model.tables}
+            self.assertEqual(role_by_name.get("Sales"), TableRole.FACT)
+            self.assertEqual(role_by_name.get("Product"), TableRole.DIMENSION)
+            self.assertEqual(role_by_name.get("Category"), TableRole.LOOKUP_OUTRIGGER)
+            rel_1_1 = [r for r in model.relationships if {r.from_table, r.to_table} == {"Sales", "Sales Order"}]
+            self.assertEqual(len(rel_1_1), 1)
+            self.assertEqual(rel_1_1[0].cardinality, "1:1")
+
 
 class TestIncrementalRefreshPolicy(unittest.TestCase):
     def test_parse_tmdl_incremental_refresh_block(self):
@@ -1266,7 +1703,7 @@ table FactSales
         self.assertEqual(policy.mode, "import")
 
     def test_table_doc_with_incremental_refresh(self):
-        from pbip_doc.docgen.table_doc import TableDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
         table_data = {
             "name": "FactOrders",
             "role": "FACT",
@@ -1298,7 +1735,7 @@ table FactSales
         self.assertIn("## Columns Data Dictionary", md)
 
     def test_table_doc_without_incremental_refresh(self):
-        from pbip_doc.docgen.table_doc import TableDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
         table_data = {
             "name": "DimCustomer",
             "role": "DIMENSION",
@@ -1315,7 +1752,7 @@ table FactSales
         self.assertIn("No Incremental Refresh Configured", md)
 
     def test_table_doc_data_sources_summary_under_description(self):
-        from pbip_doc.docgen.table_doc import TableDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
         table_data = {
             "name": "Sales",
             "role": "FACT",
@@ -1382,10 +1819,33 @@ in
         self.assertEqual(tbl.rows[0], ["Milan, Lombardy", "Italy"])
         self.assertEqual(tbl.rows[1], ["Paris", "France"])
 
+    def test_parse_inline_table_with_dates_nullable_types_and_comments(self):
+        from pbip_doc.m_table_parser import parse_m_inline_table
+        m_code = """
+        let
+            Source = #table(
+                type table [ID = nullable Int64.Type, EventDate = date, CreatedAt = datetime],
+                {
+                    {1, #date(2025, 3, 9), #datetime(2025, 3, 9, 14, 5, 0)},
+                    {-2, null, /* inline comment */ #datetime(2025, 12, 31, 23, 59, 59)}
+                }
+            )
+        in
+            Source
+        """
+        tbl = parse_m_inline_table(m_code)
+        self.assertIsNotNone(tbl)
+        self.assertEqual(tbl.columns, ["ID", "EventDate", "CreatedAt"])
+        self.assertEqual(tbl.column_types["ID"], "nullable Int64.Type")
+        self.assertEqual(tbl.column_types["EventDate"], "date")
+        self.assertEqual(tbl.rows[0], ["1", "2025-03-09", "2025-03-09 14:05:00"])
+        self.assertEqual(tbl.rows[1], ["-2", None, "2025-12-31 23:59:59"])
+        self.assertIsNone(parse_m_inline_table("#table(...)"))
+
 
 class TestExpressionDocGen(unittest.TestCase):
     def test_generate_expression_doc(self):
-        from pbip_doc.docgen.expression_doc import ExpressionDocBuilder
+        from pbip_doc.docgen.markdown.expression import ExpressionDocBuilder
         expr_data = {
             "query_name": "StatusLookup",
             "is_staging": True,
@@ -1452,20 +1912,20 @@ class TestExpressionDocGen(unittest.TestCase):
         generator_default = MarkdownDocGenerator()
         docs_default = generator_default.generate_all_documents(sample_model)
 
-        self.assertIn("TestModel.md", docs_default)
+        self.assertIn("README.md", docs_default)
         self.assertIn("tables/FactOrders.md", docs_default)
         self.assertIn("etl/Staging_Orders.md", docs_default)
-        self.assertNotIn("## Power Query Dataflow & Expressions", docs_default["TestModel.md"])
-        self.assertIn("[`Staging_Orders`](etl/Staging_Orders.md)", docs_default["TestModel.md"])
+        self.assertNotIn("## Power Query Dataflow & Expressions", docs_default["README.md"])
+        self.assertIn("[`Staging_Orders`](etl/Staging_Orders.md)", docs_default["README.md"])
 
-        # 2. Disabled config: include_expression_chapter=False
-        generator_disabled = MarkdownDocGenerator(config=DocGenConfig(include_expression_chapter=False))
+        # 2. Disabled config: include_etl=False (no etl/ files generated)
+        generator_disabled = MarkdownDocGenerator(config=DocGenConfig(include_etl=False))
         docs_disabled = generator_disabled.generate_all_documents(sample_model)
 
-        self.assertIn("TestModel.md", docs_disabled)
+        self.assertIn("README.md", docs_disabled)
         self.assertIn("tables/FactOrders.md", docs_disabled)
-        self.assertIn("etl/Staging_Orders.md", docs_disabled)
-        self.assertNotIn("## Power Query Dataflow & Expressions", docs_disabled["TestModel.md"])
+        self.assertNotIn("etl/Staging_Orders.md", docs_disabled)
+        self.assertNotIn("## Power Query Dataflow & Expressions", docs_disabled["README.md"])
 
         # 3. Custom layout config including power_query tab
         cfg_custom = DocGenConfig(
@@ -1483,13 +1943,14 @@ class TestExpressionDocGen(unittest.TestCase):
         )
         generator_custom = MarkdownDocGenerator(config=cfg_custom)
         docs_custom = generator_custom.generate_all_documents(sample_model)
-        self.assertIn("## Power Query Dataflow & Expressions", docs_custom["TestModel.md"])
-        self.assertIn("Staging_Orders", docs_custom["TestModel.md"])
+        self.assertIn("## Power Query Dataflow & Expressions", docs_custom["README.md"])
+        self.assertIn("Staging_Orders", docs_custom["README.md"])
 
     def test_parameter_catalog_and_expression_doc_generation(self):
-        from pbip_doc.docgen.expression_doc import ExpressionDocBuilder
-        from pbip_doc.docgen.index_doc import IndexDocBuilder
-        from pbip_doc.docgen.html_builders import HtmlIndexBuilder, HtmlExpressionBuilder
+        from pbip_doc.docgen.markdown.expression import ExpressionDocBuilder
+        from pbip_doc.docgen.markdown.index import IndexDocBuilder
+        from pbip_doc.docgen.html.index import HtmlIndexBuilder
+        from pbip_doc.docgen.html.expression import HtmlExpressionBuilder
 
         param_expr = {
             "query_name": "ApiServiceUrl",
@@ -1533,7 +1994,7 @@ class TestExpressionDocGen(unittest.TestCase):
 
         # 2. Index Markdown (Decoupled by default: no parameter chapter in overview; parameter linked in sources table)
         from pbip_doc.docgen.config import DocGenConfig
-        cfg_chapter = DocGenConfig(include_expression_chapter=True)
+        cfg_chapter = DocGenConfig()
         idx_builder = IndexDocBuilder(full_model, cfg_chapter, project_name="ParamModel")
         idx_md = idx_builder.build_markdown()
         self.assertNotIn("### Query Parameters M (1)", idx_md)
@@ -1541,7 +2002,6 @@ class TestExpressionDocGen(unittest.TestCase):
 
         # Verify markdown engine still supports power_query / parameters when configured in layout
         cfg_custom_md = DocGenConfig(
-            include_expression_chapter=True,
             layout_config={
                 "model": {
                     "tabs": [
@@ -1567,7 +2027,6 @@ class TestExpressionDocGen(unittest.TestCase):
 
         # Verify engine still supports power_query when configured in layout
         cfg_custom = DocGenConfig(
-            include_expression_chapter=True,
             layout_config={
                 "model": {
                     "tabs": [
@@ -1697,14 +2156,14 @@ class TestInheritedEntitiesAndExternalMeasures(unittest.TestCase):
         docs = generator.generate_all_documents(sample_model)
 
         # 1. Local files generated, inherited standalone files skipped
-        self.assertIn("CompositeReportModel.md", docs)
+        self.assertIn("README.md", docs)
         self.assertIn("tables/LocalTargets.md", docs)
         self.assertNotIn("tables/Customer.md", docs)
         self.assertNotIn("measures/Customer/Total_Sales.md", docs)
         self.assertIn("measures/Customer/Local_Stretch_KPI.md", docs)
 
         # 2. In index, inherited table and external measure are indexed without dead links
-        index_md = docs["CompositeReportModel.md"]
+        index_md = docs["README.md"]
         self.assertIn("`Customer`", index_md)
         self.assertIn("— *(Inherited Entity)*", index_md)
         self.assertIn("📦 Inherited", index_md)
@@ -1810,29 +2269,29 @@ class TestInheritedEntitiesAndExternalMeasures(unittest.TestCase):
         cfg = DocGenConfig()
         # Test apply_overrides with string boolean, int, and list coercion
         cfg.apply_overrides({
-            "include_table_m_code": "false",
+            "include_yaml_frontmatter": "false",
             "exclude_auto_date_tables": "0",
             "include_inherited_entities": "true",
             "excluded_tables": "TableA, TableB",
             "output_dir": "custom_docs",
         })
-        self.assertFalse(cfg.include_table_m_code)
+        self.assertFalse(cfg.include_yaml_frontmatter)
         self.assertFalse(cfg.exclude_auto_date_tables)
         self.assertTrue(cfg.include_inherited_entities)
         self.assertEqual(cfg.excluded_tables, ["TableA", "TableB"])
         self.assertEqual(cfg.output_dir, "custom_docs")
 
         # Test parse_set_arg
-        k, v = DocGenConfig.parse_set_arg("include_expression_docs=false")
-        self.assertEqual(k, "include_expression_docs")
+        k, v = DocGenConfig.parse_set_arg("include_etl=false")
+        self.assertEqual(k, "include_etl")
         self.assertEqual(v, "false")
 
         # Test template dict and descriptions
         tmpl = DocGenConfig.get_template_dict()
-        self.assertIn("include_table_m_code", tmpl)
+        self.assertIn("include_yaml_frontmatter", tmpl)
         self.assertIn("$schema", tmpl)
         descs = DocGenConfig.get_descriptions()
-        self.assertIn("include_table_m_code", descs)
+        self.assertIn("include_yaml_frontmatter", descs)
 
     def test_cli_load_config_with_json_and_set(self):
         from pbip_doc.cli import _load_cli_config
@@ -1846,9 +2305,9 @@ class TestInheritedEntitiesAndExternalMeasures(unittest.TestCase):
         parser.add_argument("--exclude-tables")
 
         # Test --set
-        args1 = parser.parse_args(["--set", "include_table_m_code=false", "--set", "output_dir=ci_docs"])
+        args1 = parser.parse_args(["--set", "include_yaml_frontmatter=false", "--set", "output_dir=ci_docs"])
         cfg1 = _load_cli_config(args1)
-        self.assertFalse(cfg1.include_table_m_code)
+        self.assertFalse(cfg1.include_yaml_frontmatter)
         self.assertEqual(cfg1.output_dir, "ci_docs")
 
     def test_parse_tmdl_function_with_triple_backticks(self):
@@ -1953,6 +2412,51 @@ function SimpleAdd = (x: int64, y: int64) => x + y
         self.assertEqual(fn.parameters[1].name, "y")
         self.assertEqual(fn.parameters_signature, "(x: int64, y: int64)")
 
+    def test_parse_tmdl_function_with_comments_and_arrow_in_default(self):
+        from pbip_doc.parser import PBIPParser
+
+        tmdl_content = """
+function LexerUdf = ```dax
+\t(
+\t\ta: double,
+\t\t/* note with ) and => inside comment */
+\t\tb: int64 = 0,
+\t\tc: string = "x => y", // line comment with )
+\t\td: int64 = COALESCE(1, 2)
+\t): double =>
+\t\t// keep body comment
+\t\ta + b + d
+\t```
+"""
+        parser = PBIPParser()
+        fns = parser._parse_tmdl_functions(tmdl_content)
+        self.assertEqual(len(fns), 1)
+        fn = fns[0]
+        self.assertEqual(fn.name, "LexerUdf")
+        self.assertEqual(fn.return_type, "double")
+        self.assertIn("// keep body comment", fn.expression)
+        self.assertIn("a + b + d", fn.expression)
+
+        self.assertEqual(len(fn.parameters), 4)
+        self.assertEqual(fn.parameters[0].name, "a")
+        self.assertEqual(fn.parameters[0].data_type, "double")
+        self.assertFalse(fn.parameters[0].is_optional)
+
+        self.assertEqual(fn.parameters[1].name, "b")
+        self.assertEqual(fn.parameters[1].data_type, "int64")
+        self.assertTrue(fn.parameters[1].is_optional)
+        self.assertEqual(fn.parameters[1].default_value, "0")
+
+        self.assertEqual(fn.parameters[2].name, "c")
+        self.assertEqual(fn.parameters[2].data_type, "string")
+        self.assertTrue(fn.parameters[2].is_optional)
+        self.assertEqual(fn.parameters[2].default_value, '"x => y"')
+
+        self.assertEqual(fn.parameters[3].name, "d")
+        self.assertEqual(fn.parameters[3].data_type, "int64")
+        self.assertTrue(fn.parameters[3].is_optional)
+        self.assertEqual(fn.parameters[3].default_value, "COALESCE(1, 2)")
+
 
 class TestCalculatedTables(unittest.TestCase):
     def test_parse_tmdl_calculated_partition_date(self):
@@ -1983,11 +2487,11 @@ class TestCalculatedTables(unittest.TestCase):
         self.assertEqual(table_def.expression, "Calendar(Date(2020,1,1), Date(2025,12,31))")
         self.assertEqual(m_code, "")
 
-        # Test Star Schema classification recognizes DAX Calendar generator
+        # Test Star Schema classification recognizes formal Date Table metadata (no DAX regex heuristic)
         resolver = StarSchemaResolver([table_def], [])
         resolver.classify_tables()
         self.assertEqual(table_def.role, TableRole.DATE_DIMENSION)
-        self.assertIn("DAX Date table generator: CALENDAR / CALENDARAUTO", table_def.classification_reasoning.criteria_matched)
+        self.assertIn("Marked as Date Table in PBIP metadata (Time Intelligence enabled) - Disconnected", table_def.classification_reasoning.criteria_matched)
 
     def test_parse_tmdl_calculated_partition_multiline_dax(self):
         tmdl_content = """table 'Customer Summary'
@@ -2104,8 +2608,8 @@ class TestCalculatedTables(unittest.TestCase):
         docs = generator.generate_all_documents(sample_model)
 
         # 1. Index contains DAX Calc badge and notice
-        self.assertIn("TestCalcModel.md", docs)
-        index_doc = docs["TestCalcModel.md"]
+        self.assertIn("README.md", docs)
+        index_doc = docs["README.md"]
         self.assertIn("🧮 DAX Calc", index_doc)
         self.assertIn("Calculated Tables", index_doc)
 
@@ -2152,7 +2656,7 @@ class TestCalculatedTables(unittest.TestCase):
         self.assertEqual(table_def.columns[0].description, "Calendar date")
 
         # Test TableDocBuilder output does not contain broken code blocks
-        from pbip_doc.docgen.table_doc import TableDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
         from pbip_doc.docgen.config import DocGenConfig
 
         tbl_data = {
@@ -2166,7 +2670,20 @@ class TestCalculatedTables(unittest.TestCase):
             "connected_dimensions": [],
             "active_relationships": [],
         }
-        md = TableDocBuilder(tbl_data, {"tables": [tbl_data], "measures": []}, DocGenConfig(include_table_rag_hints=True)).build_markdown()
+        cfg_rag_tbl = DocGenConfig(
+            layout_config={
+                "table": {
+                    "tabs": [
+                        {
+                            "id": "tab-rag",
+                            "label": "RAG",
+                            "blocks": [{"id": "rag_block", "functions": ["rag"]}],
+                        }
+                    ]
+                }
+            }
+        )
+        md = TableDocBuilder(tbl_data, {"tables": [tbl_data], "measures": []}, cfg_rag_tbl).build_markdown()
         self.assertNotIn("- **DAX Table Definition**:", md)
         self.assertIn("- **Computation Type**: In-memory DAX Calculated Table", md)
 
@@ -2247,22 +2764,26 @@ class TestTopologicalKeyResolution(unittest.TestCase):
         self.assertTrue(resolver._is_key_column(col_ship_date, "FactVendite"))
         self.assertFalse(resolver._is_metric_column(col_ship_date, "FactVendite"))
 
-    def test_degenerate_dimension_semantic_fallback(self):
+    def test_no_tier3_suffix_guessing_on_key_columns(self):
         """
-        Verify that degenerate dimension columns (e.g. TransactionID) with no relationships
-        are still recognized as keys via semantic fallback rather than treated as business metrics.
+        DEV-062: Verify Tier 3 suffix/name heuristic is removed from _is_key_column.
+        Columns named customer_id / TransactionID without a relationship and without is_key=True
+        must NOT be classified as keys; only topological participation or explicit is_key=True counts.
         """
         col_tx = ColumnDefinition(name="TransactionID", data_type="int64")
+        col_cust_id = ColumnDefinition(name="customer_id", data_type="int64")
+        col_explicit_pk = ColumnDefinition(name="SurrogatePK", data_type="int64", is_key=True)
         fact_sales = TableDefinition(
             name="FactSales",
             role=TableRole.UNKNOWN,
             classification_reasoning=None,
-            columns=[col_tx],
+            columns=[col_tx, col_cust_id, col_explicit_pk],
         )
 
         resolver = StarSchemaResolver([fact_sales], [])
-        self.assertTrue(resolver._is_key_column(col_tx, "FactSales"))
-        self.assertFalse(resolver._is_metric_column(col_tx, "FactSales"))
+        self.assertFalse(resolver._is_key_column(col_tx, "FactSales"))
+        self.assertFalse(resolver._is_key_column(col_cust_id, "FactSales"))
+        self.assertTrue(resolver._is_key_column(col_explicit_pk, "FactSales"))
 
     def test_relationships_with_excluded_tables_kept_out_of_perimeter(self):
         """
@@ -2425,7 +2946,7 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         empty_cfg = DocGenConfig()
         self.assertIsNone(empty_cfg.resolve_external_base_url("CentralModel"))
 
-        # 2. Table URL resolution
+        # 2. Table URL resolution (ARC-028: external models link to root URL only)
         table_inherited = {
             "name": "DimCustomer",
             "is_inherited": True,
@@ -2433,7 +2954,7 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         }
         self.assertEqual(
             cfg.resolve_external_table_url(table_inherited),
-            "https://sp.company.com/sites/central_model/tables/DimCustomer.md",
+            "https://sp.company.com/sites/central_model",
         )
 
         table_secondary = {
@@ -2443,14 +2964,14 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         }
         self.assertEqual(
             cfg.resolve_external_table_url(table_secondary),
-            "https://sp.company.com/sites/docs/SecondaryModel/tables/DimProduct.md",
+            "https://sp.company.com/sites/docs/SecondaryModel",
         )
 
         # Local non-inherited table returns None
         table_local = {"name": "FactSales", "is_inherited": False}
         self.assertIsNone(cfg.resolve_external_table_url(table_local))
 
-        # 3. Measure URL resolution
+        # 3. Measure URL resolution (ARC-028: external models link to root URL only)
         measure_ext = {
             "name": "RemoteSales",
             "table": "DimCustomer",
@@ -2459,7 +2980,7 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         }
         self.assertEqual(
             cfg.resolve_external_measure_url(measure_ext, [table_inherited]),
-            "https://sp.company.com/sites/central_model/measures/DimCustomer/RemoteSales.md",
+            "https://sp.company.com/sites/central_model",
         )
 
         # Measure where table has the expression source
@@ -2471,7 +2992,29 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         }
         self.assertEqual(
             cfg.resolve_external_measure_url(measure_ext2, [table_secondary]),
-            "https://sp.company.com/sites/docs/SecondaryModel/measures/DimProduct/ProdCount.md",
+            "https://sp.company.com/sites/docs/SecondaryModel",
+        )
+
+        # 4. Extension parameter accepted for backward compatibility; root URL returned unchanged (ARC-028)
+        self.assertEqual(
+            cfg.resolve_external_table_url(table_inherited, ext=".html"),
+            "https://sp.company.com/sites/central_model",
+        )
+        self.assertEqual(
+            cfg.resolve_external_table_url(table_inherited, ext=".aspx"),
+            "https://sp.company.com/sites/central_model",
+        )
+        self.assertEqual(
+            cfg.resolve_external_measure_url(measure_ext, [table_inherited], ext=".html"),
+            "https://sp.company.com/sites/central_model",
+        )
+        self.assertEqual(
+            cfg.resolve_external_table_url_by_name("DimCustomer", "CentralModel", ext=".aspx"),
+            "https://sp.company.com/sites/central_model",
+        )
+        self.assertEqual(
+            cfg.resolve_external_measure_url_by_name("RemoteSales", "DimCustomer", "CentralModel", ext=".html"),
+            "https://sp.company.com/sites/central_model",
         )
 
     def test_markdown_generation_with_base_doc_url(self):
@@ -2514,7 +3057,7 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         generator = MarkdownDocGenerator(config=cfg)
         docs = generator.generate_all_documents(sample_model)
 
-        index_doc = docs["TestModel.md"]
+        index_doc = docs["README.md"]
         self.assertIn(f"[`FactOrders`]({base_url}/tables/FactOrders.md)", index_doc)
         self.assertIn(f"[`[Total Sales]`]({base_url}/measures/FactOrders/Total_Sales.md)", index_doc)
 
@@ -2586,15 +3129,15 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         docs1 = gen1.generate_all_documents(sample_model)
 
         fact_doc1 = docs1["tables/FactSales.md"]
-        # Connected dimension should now have a link to external doc!
-        self.assertIn("[DimCustomer](https://docs.company.internal/models/CentralDataModel/tables/DimCustomer.md)", fact_doc1)
+        # Connected dimension should now have a link to external model root URL (ARC-028)
+        self.assertIn("[DimCustomer](https://docs.company.internal/models/CentralDataModel)", fact_doc1)
 
         margin_doc1 = docs1["measures/FactSales/Margin.md"]
-        # Direct dependency RemoteCost should now have link to external doc!
-        self.assertIn("[RemoteCost](https://docs.company.internal/models/CentralDataModel/measures/DimCustomer/RemoteCost.md)", margin_doc1)
+        # Direct dependency RemoteCost should now have link to external model root URL (ARC-028)
+        self.assertIn("[RemoteCost](https://docs.company.internal/models/CentralDataModel)", margin_doc1)
 
-        index_doc1 = docs1["CompositeModel.md"]
-        self.assertIn("[`[RemoteCost]`](https://docs.company.internal/models/CentralDataModel/measures/DimCustomer/RemoteCost.md) *(External)*", index_doc1)
+        index_doc1 = docs1["README.md"]
+        self.assertIn("[`[RemoteCost]`](https://docs.company.internal/models/CentralDataModel) *(External)*", index_doc1)
 
         # Case 2: NO external doc URL configured -> retains current fallback message without link
         cfg_no_ext = DocGenConfig()
@@ -2607,9 +3150,9 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
 
         margin_doc2 = docs2["measures/FactSales/Margin.md"]
         self.assertNotIn("https://", margin_doc2)
-        self.assertIn("`[RemoteCost]` *(External Measure)*", margin_doc2)
+        self.assertIn("`[RemoteCost]` *(External Measure - Model: `CentralDataModel`)*", margin_doc2)
 
-        index_doc2 = docs2["CompositeModel.md"]
+        index_doc2 = docs2["README.md"]
         self.assertIn("*(External Measure)*", index_doc2)
 
     def test_cli_flags_doc_urls(self):
@@ -2713,25 +3256,26 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
             docs = gen.generate_all_documents(model.to_dict())
 
             index_md = next(v for k, v in docs.items() if "/" not in k and "\\" not in k and k.endswith(".md"))
-            # 1. Physical data sources section in master index
+            # 1. Physical data sources section in master index (upstream external model links to root URL)
             self.assertIn("## Detected Physical Data Sources", index_md)
             self.assertIn("`POWERBI_SEMANTIC_MODEL`", index_md)
             self.assertIn("`powerbi://api.powerbi.com/v1.0/myorg/Workgroup`", index_md)
-            self.assertIn("`AdventureWorks`", index_md)
+            self.assertIn("[**AdventureWorks**](https://docs.company.internal/bi/models/AdventureWorks)", index_md)
 
-            # 2. Absolute link to table must use AdventureWorks, NOT DirectQuery to AS - AdventureWorks
+            # 2. External link to table points to AdventureWorks root URL (ARC-028), NOT DirectQuery to AS - AdventureWorks
             self.assertIn(
-                "[`Customer`](https://docs.company.internal/bi/models/AdventureWorks/tables/DimCustomer.md) *(External)*",
+                "[`Customer`](https://docs.company.internal/bi/models/AdventureWorks) *(External)*",
                 index_md,
             )
-            self.assertNotIn("DirectQuery to AS - AdventureWorks/tables", index_md)
+            self.assertNotIn("DirectQuery to AS - AdventureWorks", index_md)
+            self.assertNotIn("/tables/DimCustomer.md", index_md)
 
-            # 3. Absolute link to measure must use AdventureWorks, NOT DirectQuery to AS - AdventureWorks
+            # 3. External link to measure points to AdventureWorks root URL (ARC-028)
             self.assertIn(
-                "[`[Total Sales]`](https://docs.company.internal/bi/models/AdventureWorks/measures/DimCustomer/Total_Sales.md) *(External)*",
+                "[`[Total Sales]`](https://docs.company.internal/bi/models/AdventureWorks) *(External)*",
                 index_md,
             )
-            self.assertNotIn("DirectQuery to AS - AdventureWorks/measures", index_md)
+            self.assertNotIn("/measures/DimCustomer/", index_md)
 
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2786,13 +3330,13 @@ class TestExternalDocUrlsAndCli(unittest.TestCase):
         tbl_url = cfg.resolve_external_table_url(sample_model["tables"][0])
         self.assertEqual(
             tbl_url,
-            "https://docs.company.internal/bi/models/RetailAnalytics/tables/Store.md",
+            "https://docs.company.internal/bi/models/RetailAnalytics",
         )
 
         meas_url = cfg.resolve_external_measure_url(sample_model["measures"][0], sample_model["tables"])
         self.assertEqual(
             meas_url,
-            "https://docs.company.internal/bi/models/RetailAnalytics/measures/Store/StoreCount.md",
+            "https://docs.company.internal/bi/models/RetailAnalytics",
         )
 
 
@@ -2846,13 +3390,13 @@ class TestPBIPProjectFrontmatter(unittest.TestCase):
         generator = MarkdownDocGenerator(cfg)
         docs = generator.generate_all_documents(sample_model)
 
-        self.assertIn("Enterprise_ERP_BI.md", docs)
+        self.assertIn("README.md", docs)
         self.assertIn("tables/DimStore.md", docs)
         self.assertIn("measures/DimStore/StoreCount.md", docs)
         self.assertIn("functions/fx_FormatCurrency.md", docs)
         self.assertIn("etl/Staging_Store.md", docs)
 
-        self.assertIn("pbip_project: Enterprise_ERP_BI", docs["Enterprise_ERP_BI.md"])
+        self.assertIn("pbip_project: Enterprise_ERP_BI", docs["README.md"])
         self.assertIn("pbip_project: Enterprise_ERP_BI", docs["tables/DimStore.md"])
         self.assertIn("pbip_project: Enterprise_ERP_BI", docs["measures/DimStore/StoreCount.md"])
         self.assertIn("pbip_project: Enterprise_ERP_BI", docs["functions/fx_FormatCurrency.md"])
@@ -3042,13 +3586,13 @@ class TestIndexDocumentationReachability(unittest.TestCase):
     def test_all_generated_markdown_reachable_from_index_default_config(self):
         """Verify that every single generated markdown file is transitively linked from <project_name>.md with default config."""
         model_data, report = self._build_full_synthetic_model()
-        cfg = DocGenConfig(include_visual_docs=True, include_expression_docs=True)
-        gen = MarkdownDocGenerator(cfg)
+        cfg_reach = DocGenConfig()
+        gen = MarkdownDocGenerator(cfg_reach)
         gen._resolve_report = lambda m: report
 
         docs = gen.generate_all_documents(model_data)
 
-        index_name = "SalesOverviewReport.md"
+        index_name = "README.md"
         self._assert_transitive_reachability(
             docs,
             index_name,
@@ -3057,7 +3601,6 @@ class TestIndexDocumentationReachability(unittest.TestCase):
 
         # Also verify reachability with layout configured to include power_query
         cfg_etl = DocGenConfig(
-            include_expression_chapter=True,
             layout_config={
                 "model": {
                     "tabs": [
@@ -3094,56 +3637,69 @@ class TestIndexDocumentationReachability(unittest.TestCase):
             msg_prefix=f"Custom layout with power_query reachability from {index_name}",
         )
 
-    def test_all_generated_markdown_reachable_custom_subdirectories(self):
-        """Verify reachability from master index when subdirectories have custom names or trailing slashes."""
-        model_data, report = self._build_full_synthetic_model()
-        cfg = DocGenConfig(
-            tables_subdir="data_tables/",
-            measures_subdir="kpi_measures/",
-            functions_subdir="udf_functions/",
-            expressions_subdir="etl_expressions/",
-            visuals_subdir="pbi_visuals/",
-            include_visual_docs=True,
-            include_expression_docs=True,
-            include_expression_chapter=True,
-            layout_config={
-                "model": {
-                    "tabs": [
-                        {
-                            "id": "tab-all",
-                            "label": "Model",
-                            "blocks": [
-                                {
-                                    "id": "b_all",
-                                    "functions": [
-                                        "description",
-                                        "physical_data_sources",
-                                        "published_tables",
-                                        "star_schema_diagram",
-                                        "udf_functions",
-                                        "measures",
-                                        "power_query",
-                                        "reports",
-                                        "details",
-                                    ],
-                                }
-                            ],
-                        }
-                    ]
-                }
-            },
+    def test_canonical_subdirectories_immutable_and_legacy_cli_flags_removed(self):
+        """Canonical subdirectories are exposed via read-only clean_* properties and legacy CLI/config overrides are removed."""
+        from pbip_doc.docgen.config import (
+            CANONICAL_TABLES_SUBDIR,
+            CANONICAL_MEASURES_SUBDIR,
+            CANONICAL_FUNCTIONS_SUBDIR,
+            CANONICAL_EXPRESSIONS_SUBDIR,
+            CANONICAL_VISUALS_SUBDIR,
+            CANONICAL_DIAGRAMS_SUBDIR,
+            CANONICAL_ASSETS_SUBDIR,
         )
-        gen = MarkdownDocGenerator(cfg)
-        gen._resolve_report = lambda m: report
+        from pbip_doc.cli import build_parser
 
-        docs = gen.generate_all_documents(model_data)
+        self.assertEqual(CANONICAL_TABLES_SUBDIR, "tables")
+        self.assertEqual(CANONICAL_MEASURES_SUBDIR, "measures")
+        self.assertEqual(CANONICAL_FUNCTIONS_SUBDIR, "functions")
+        self.assertEqual(CANONICAL_EXPRESSIONS_SUBDIR, "etl")
+        self.assertEqual(CANONICAL_VISUALS_SUBDIR, "visuals")
+        self.assertEqual(CANONICAL_DIAGRAMS_SUBDIR, "diagrams")
+        self.assertEqual(CANONICAL_ASSETS_SUBDIR, "assets")
 
-        index_name = "SalesOverviewReport.md"
-        self._assert_transitive_reachability(
-            docs,
-            index_name,
-            msg_prefix=f"With custom subdirectories reachability from {index_name}",
+        cfg = DocGenConfig()
+        self.assertEqual(cfg.clean_tables_subdir, "tables")
+        self.assertEqual(cfg.clean_measures_subdir, "measures")
+        self.assertEqual(cfg.clean_functions_subdir, "functions")
+        self.assertEqual(cfg.clean_expressions_subdir, "etl")
+        self.assertEqual(cfg.clean_visuals_subdir, "visuals")
+        self.assertEqual(cfg.clean_diagrams_subdir, "diagrams")
+        self.assertEqual(cfg.clean_assets_subdir, "assets")
+
+        removed_fields = (
+            "tables_subdir",
+            "measures_subdir",
+            "functions_subdir",
+            "expressions_subdir",
+            "visuals_subdir",
+            "diagrams_subdir",
+            "visual_assets_subdir",
         )
+        tmpl = DocGenConfig.get_template_dict()
+        descs = DocGenConfig.get_descriptions()
+        for field_name in removed_fields:
+            self.assertFalse(hasattr(cfg, field_name), f"Removed field still present on DocGenConfig: {field_name}")
+            self.assertNotIn(field_name, tmpl)
+            self.assertNotIn(field_name, descs)
+            with self.assertRaises(TypeError):
+                DocGenConfig(**{field_name: "custom"})
+
+        parser = build_parser()
+        help_text = parser.format_help()
+        removed_flags = (
+            "--tables-dir", "--tables-subdir",
+            "--measures-dir", "--measures-subdir",
+            "--functions-dir", "--functions-subdir",
+            "--expressions-dir", "--expressions-subdir",
+            "--visuals-dir", "--visuals-subdir",
+            "--diagrams-dir", "--diagrams-subdir",
+        )
+        for flag in removed_flags:
+            self.assertNotIn(flag, help_text)
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(["docgen", "dummy_path", flag, "custom_dir"])
 
     def test_reachability_sample_ecommerce_sales(self):
         """Verify reachability on real PBIP sample: Ecommerce_Sales."""
@@ -3154,7 +3710,7 @@ class TestIndexDocumentationReachability(unittest.TestCase):
         gen = MarkdownDocGenerator()
         docs = gen.generate_all_documents(ecom_dir)
 
-        index_name = "Ecommerce_Sales.md"
+        index_name = "README.md"
         self._assert_transitive_reachability(
             docs,
             index_name,
@@ -3162,35 +3718,38 @@ class TestIndexDocumentationReachability(unittest.TestCase):
         )
 
     def test_no_phantom_links_when_expressions_or_visuals_disabled(self):
-        """Verify that when expression or visual docs are disabled, no links to missing files are present."""
+        """Verify that when ETL or report docs are disabled, no links to missing files are present."""
         model_data, report = self._build_full_synthetic_model()
-        cfg = DocGenConfig(include_visual_docs=False, include_expression_docs=False)
+        cfg = DocGenConfig(include_reports=False, include_etl=False)
         gen = MarkdownDocGenerator(cfg)
         gen._resolve_report = lambda m: report
 
         docs = gen.generate_all_documents(model_data)
-        index_name = "SalesOverviewReport.md"
+        index_name = "README.md"
         self.assertIn(index_name, docs)
         index_content = docs[index_name]
         links = set(re.findall(r'\[.*?\]\(([^)]+)\)', index_content))
 
-        # Check no links start with expressions/ or visuals/
-        expr_links = [l for l in links if l.startswith("expressions/")]
+        # Check no links start with etl/ or visuals/
+        expr_links = [l for l in links if l.startswith("etl/") or l.startswith("expressions/")]
         vis_links = [l for l in links if l.startswith("visuals/")]
 
         self.assertEqual(expr_links, [], f"Found phantom expression links in {index_name}: {expr_links}")
         self.assertEqual(vis_links, [], f"Found phantom visual links in {index_name}: {vis_links}")
 
     def test_custom_index_filename_override(self):
-        """Verify that setting config.index_filename explicitly overrides the default <project_name>.md naming."""
+        """Verify Markdown index is standardized to README.md and pruned index_filename param is rejected."""
         model_data, report = self._build_full_synthetic_model()
-        cfg = DocGenConfig(index_filename="CUSTOM_INDEX.md")
-        gen = MarkdownDocGenerator(cfg)
+        with self.assertRaises(TypeError):
+            DocGenConfig(index_filename="CUSTOM_INDEX.md")
+
+        gen = MarkdownDocGenerator(DocGenConfig())
         gen._resolve_report = lambda m: report
 
         docs = gen.generate_all_documents(model_data)
-        self.assertIn("CUSTOM_INDEX.md", docs)
+        self.assertIn("README.md", docs)
         self.assertNotIn("ReachabilityModel.md", docs)
+        self.assertNotIn("SalesOverviewReport.md", docs)
 
 
 
@@ -3527,27 +4086,31 @@ in
 
 class TestSingleModelBacklinksAndUdfIntegrity(unittest.TestCase):
     def test_single_model_backlinks_and_bound_reports_count_on_ecommerce_sample(self):
-        """Verifies Single-Model Mode links back to <Model>.md (never broken README.md) and counts bound report."""
+        """Verifies Single-Model Mode links back to standardized README.md and counts bound report."""
         sample_path = Path(__file__).resolve().parent.parent / "samples" / "Ecommerce_Sales"
         gen = MarkdownDocGenerator(DocGenConfig())
         docs = gen.generate_all_documents(str(sample_path))
 
-        self.assertIn("Ecommerce_Sales.md", docs)
-        self.assertIn("**Bound Reports**: `1`", docs["Ecommerce_Sales.md"])
+        self.assertIn("README.md", docs)
+        self.assertNotIn("Ecommerce_Sales.md", docs)
+        self.assertIn("**Bound Reports**: `1`", docs["README.md"])
 
+        import hashlib
+        gm_pct_hash = hashlib.sha256("Gross Margin %".encode("utf-8")).hexdigest()[:6]
         for rel_path, expected_link in [
-            ("tables/Orders.md", "](../Ecommerce_Sales.md)"),
-            ("measures/Orders/Gross_Margin_.md", "](../../Ecommerce_Sales.md)"),
-            ("functions/SafeDivide.md", "](../Ecommerce_Sales.md)"),
-            ("etl/README.md", "](../Ecommerce_Sales.md)"),
+            ("tables/Orders.md", "](../README.md)"),
+            (f"measures/Orders/Gross_Margin_{gm_pct_hash}.md", "](../../README.md)"),
+            ("measures/Orders/Revenue_YoY_Growth.md", "](../../README.md)"),
+            ("functions/SafeDivide.md", "](../README.md)"),
+            ("etl/README.md", "](../README.md)"),
         ]:
             self.assertIn(rel_path, docs, f"Missing expected doc {rel_path}")
             self.assertIn(expected_link, docs[rel_path], f"{rel_path} should link to {expected_link}")
-            self.assertNotIn("](../README.md)", docs[rel_path])
-            self.assertNotIn("](../../README.md)", docs[rel_path])
+            self.assertNotIn("](../Ecommerce_Sales.md)", docs[rel_path])
+            self.assertNotIn("](../../Ecommerce_Sales.md)", docs[rel_path])
 
     def test_function_doc_builder_no_duplicate_sections_and_respects_flags(self):
-        """Verifies FunctionDocBuilder renders Description, Parameters, and Formula once each and respects config flags."""
+        """Verifies FunctionDocBuilder renders Description, Parameters, and Formula once each and respects layout_config."""
         fn_data = {
             "name": "SafeDivide",
             "expression": "DIVIDE(Numerator, Denominator, 0)",
@@ -3567,15 +4130,39 @@ class TestSingleModelBacklinksAndUdfIntegrity(unittest.TestCase):
         self.assertEqual(md_full.count("## Parameters & Arguments"), 1)
         self.assertEqual(md_full.count("## Implementation Formula"), 1)
         self.assertIn("**Return Type**: `Variant`", md_full)
-        self.assertIn("](../Ecommerce_Sales.md)", md_full)
+        self.assertIn("](../README.md)", md_full)
 
-        cfg_no_params = DocGenConfig(include_function_parameters_section=False)
+        cfg_no_params = DocGenConfig(
+            layout_config={
+                "function": {
+                    "tabs": [
+                        {
+                            "id": "tab-definition",
+                            "label": "Definition",
+                            "blocks": [{"id": "b1", "functions": ["description", "dax_formula"]}],
+                        }
+                    ]
+                }
+            }
+        )
         md_no_params = FunctionDocBuilder(fn_data, model_data, cfg_no_params, project_name="Ecommerce_Sales").build_markdown()
         self.assertEqual(md_no_params.count("## Description"), 1)
         self.assertNotIn("## Parameters & Arguments", md_no_params)
         self.assertEqual(md_no_params.count("## Implementation Formula"), 1)
 
-        cfg_no_formula = DocGenConfig(include_function_formula_section=False)
+        cfg_no_formula = DocGenConfig(
+            layout_config={
+                "function": {
+                    "tabs": [
+                        {
+                            "id": "tab-definition",
+                            "label": "Definition",
+                            "blocks": [{"id": "b1", "functions": ["description", "parameters"]}],
+                        }
+                    ]
+                }
+            }
+        )
         md_no_formula = FunctionDocBuilder(fn_data, model_data, cfg_no_formula, project_name="Ecommerce_Sales").build_markdown()
         self.assertEqual(md_no_formula.count("## Description"), 1)
         self.assertEqual(md_no_formula.count("## Parameters & Arguments"), 1)
@@ -3594,6 +4181,1114 @@ class TestSingleModelBacklinksAndUdfIntegrity(unittest.TestCase):
         safe_divide = next((f for f in model_dict.get("functions", []) if f.get("name") == "SafeDivide"), None)
         self.assertIsNotNone(safe_divide, "Expected SafeDivide UDF in Ecommerce_Sales sample")
         self.assertEqual(safe_divide["return_type"], "Variant")
+
+    def test_measure_doc_builder_udf_tabular_layout(self):
+        """ARC-024: Verifies structured table layout for referenced DAX UDFs in Measure Markdown documentation."""
+        from pbip_doc.docgen.markdown.measure import MeasureDocBuilder
+        from pbip_doc.docgen.config import DocGenConfig
+
+        model_data = {
+            "model_name": "Corporate_DW",
+            "tables": [{"name": "Sales", "columns": []}],
+            "functions": [
+                {
+                    "name": "fx_CalcMargin",
+                    "parameters_signature": "(cost: decimal, price: decimal)",
+                    "return_type": "SCALAR",
+                    "model_name": "Corporate_DW",
+                }
+            ],
+            "measures": [],
+        }
+        measure_data = {
+            "name": "MarginRate",
+            "table": "Sales",
+            "expression": "fx_CalcMargin([Cost], [Price])",
+            "referenced_functions": ["fx_CalcMargin"],
+            "direct_dependencies": [],
+            "all_upstream": [],
+            "downstream": [],
+        }
+
+        builder = MeasureDocBuilder(
+            measure_data=measure_data,
+            full_model=model_data,
+            config=DocGenConfig(),
+            project_name="Corporate_DW",
+        )
+        md = builder.build_markdown()
+        self.assertIn("### Referenced User-Defined Functions (UDFs):", md)
+        self.assertIn("| Function | Parameters | Return Type | Data Model |", md)
+        self.assertIn("| :--- | :--- | :--- | :--- |", md)
+        self.assertIn("| [fx_CalcMargin](../../functions/fx_CalcMargin.md) | (cost: decimal, price: decimal) | SCALAR | Corporate_DW |", md)
+
+    def test_measure_analyzer_column_preindex_and_deterministic_resolution(self):
+        """Verifies O(1) column pre-indexing and 4-tier deterministic resolution of naked [Column] references."""
+        tbl_dim = TableDefinition(
+            name="DimProduct",
+            role=TableRole.DIMENSION,
+            classification_reasoning=TableRoleClassification(TableRole.DIMENSION, 1.0),
+            columns=[
+                ColumnDefinition(name="ProductKey", data_type="int64", is_key=True),
+                ColumnDefinition(name="UnitPrice", data_type="decimal"),
+                ColumnDefinition(name="ListPrice", data_type="decimal"),
+            ],
+        )
+        tbl_fact = TableDefinition(
+            name="FactSales",
+            role=TableRole.FACT,
+            classification_reasoning=TableRoleClassification(TableRole.FACT, 1.0),
+            columns=[
+                ColumnDefinition(name="ProductKey", data_type="int64"),
+                ColumnDefinition(name="UnitPrice", data_type="decimal"),
+                ColumnDefinition(name="Quantity", data_type="int64"),
+            ],
+        )
+        tbl_kpi = TableDefinition(
+            name="KPI_Measures",
+            role=TableRole.PARAMETER_UTILITY,
+            classification_reasoning=TableRoleClassification(TableRole.PARAMETER_UTILITY, 1.0),
+            columns=[ColumnDefinition(name="Dummy", data_type="int64")],
+        )
+
+        # 1. Iterator table takes precedence over measure host table (DimProduct)
+        m_iter = MeasureDefinition(
+            name="IterSales",
+            table="DimProduct",
+            dax_expression="SUMX(FactSales, [UnitPrice] * [Quantity])",
+        )
+        # 2. Measure host table resolves ambiguity when no table is referenced in DAX
+        m_host = MeasureDefinition(
+            name="HostPriceSum",
+            table="FactSales",
+            dax_expression="SUM([UnitPrice])",
+        )
+        # 3. Unique column in model resolves even from unrelated host table
+        m_unique = MeasureDefinition(
+            name="UniqueListSum",
+            table="KPI_Measures",
+            dax_expression="SUM([ListPrice])",
+        )
+        # 4. Unresolved ambiguity falls back deterministically to lexicographically first table ("DimProduct" < "FactSales")
+        m_ambig = MeasureDefinition(
+            name="AmbigPriceSum",
+            table="KPI_Measures",
+            dax_expression='IF(1=1, SUM([UnitPrice]), 0) & "FactSales [Quantity]"',
+        )
+
+        resolver = MeasureDependencyResolver(
+            [m_iter, m_host, m_unique, m_ambig],
+            [tbl_fact, tbl_dim, tbl_kpi],
+        )
+        resolver.analyze()
+
+        # Verify pre-indexed O(1) hash map
+        self.assertEqual(resolver.column_to_tables["unitprice"], ["DimProduct", "FactSales"])
+        self.assertEqual(resolver.column_to_tables["listprice"], ["DimProduct"])
+
+        # 1. Iterator resolution
+        self.assertIn("FactSales", m_iter.referenced_tables)
+        self.assertEqual(
+            m_iter.referenced_columns,
+            [
+                {"table": "FactSales", "column": "Quantity"},
+                {"table": "FactSales", "column": "UnitPrice"},
+            ],
+        )
+        # 2. Host table resolution
+        self.assertEqual(m_host.referenced_columns, [{"table": "FactSales", "column": "UnitPrice"}])
+        self.assertEqual(m_host.referenced_tables, ["FactSales"])
+        # 3. Unique table resolution
+        self.assertEqual(m_unique.referenced_columns, [{"table": "DimProduct", "column": "ListPrice"}])
+        # 4. Lexicographic deterministic resolution + string literal masking
+        self.assertEqual(m_ambig.referenced_columns, [{"table": "DimProduct", "column": "UnitPrice"}])
+        self.assertEqual(m_ambig.referenced_tables, ["DimProduct"])
+
+    def test_measure_analyzer_unquoted_iterator_tables_in_referenced_tables(self):
+        """Verifies standalone unquoted tables in DAX iterators (FILTER, CALCULATETABLE, TOPN) are tracked."""
+        tbl_cust = TableDefinition(
+            name="DimCustomer",
+            role=TableRole.DIMENSION,
+            classification_reasoning=TableRoleClassification(TableRole.DIMENSION, 1.0),
+            columns=[ColumnDefinition(name="Region", data_type="string")],
+        )
+        tbl_fact = TableDefinition(
+            name="FactSales",
+            role=TableRole.FACT,
+            classification_reasoning=TableRoleClassification(TableRole.FACT, 1.0),
+            columns=[ColumnDefinition(name="SalesAmount", data_type="decimal")],
+        )
+        m = MeasureDefinition(
+            name="EU Sales",
+            table="FactSales",
+            dax_expression="CALCULATE(COUNTROWS(CALCULATETABLE(FactSales)), FILTER(DimCustomer, [Region] = \"EU\"))",
+        )
+        resolver = MeasureDependencyResolver([m], [tbl_cust, tbl_fact])
+        resolver.analyze()
+
+        self.assertEqual(m.referenced_tables, ["DimCustomer", "FactSales"])
+        self.assertEqual(m.referenced_columns, [{"table": "DimCustomer", "column": "Region"}])
+
+    def test_measure_analyzer_cyclic_measures_loop_safety_and_memoized_depth(self):
+        """Verifies 3-state DFS memoized depth calculation and deque BFS handle cycles and deep DAGs safely."""
+        tbl = TableDefinition(
+            name="Fact",
+            role=TableRole.FACT,
+            classification_reasoning=TableRoleClassification(TableRole.FACT, 1.0),
+            columns=[ColumnDefinition(name="Val", data_type="int64")],
+        )
+        # Diamond DAG + cycle
+        m_base = MeasureDefinition(name="Base", table="Fact", dax_expression="SUM(Fact[Val])")
+        m_left = MeasureDefinition(name="Left", table="Fact", dax_expression="[Base] + 1")
+        m_right = MeasureDefinition(name="Right", table="Fact", dax_expression="[Left] + [Base]")
+        m_top = MeasureDefinition(name="Top", table="Fact", dax_expression="[Right] + [Left]")
+
+        # Mutual cycle: CycA <-> CycB
+        m_cyca = MeasureDefinition(name="CycA", table="Fact", dax_expression="[CycB] + 1")
+        m_cycb = MeasureDefinition(name="CycB", table="Fact", dax_expression="[CycA] + 1")
+
+        resolver = MeasureDependencyResolver(
+            [m_base, m_left, m_right, m_top, m_cyca, m_cycb],
+            [tbl],
+        )
+        resolver.analyze()
+
+        self.assertEqual(m_base.calculation_depth, 0)
+        self.assertEqual(m_left.calculation_depth, 1)
+        self.assertEqual(m_right.calculation_depth, 2)
+        self.assertEqual(m_top.calculation_depth, 3)
+
+        # Cycle completes safely with finite depth and without self in upstream
+        self.assertIsInstance(m_cyca.calculation_depth, int)
+        self.assertIsInstance(m_cycb.calculation_depth, int)
+        self.assertEqual(m_cyca.all_upstream_measures, ["CycB"])
+        self.assertEqual(m_cycb.all_upstream_measures, ["CycA"])
+
+        # Transitive upstream & downstream BFS using deque
+        self.assertEqual(resolver._get_transitive_upstream("Top"), {"Base", "Left", "Right"})
+        self.assertEqual(resolver._get_transitive_downstream("Base"), {"Left", "Right", "Top"})
+        self.assertEqual(resolver._get_transitive_downstream("CycA"), {"CycB"})
+
+
+class TestIngestionAndPublicationScope(unittest.TestCase):
+    """Validates separation between Ingestion Scope (read_*) and Publication Scope (include_*)."""
+
+    def setUp(self):
+        self.samples_dir = Path(__file__).resolve().parent.parent / "samples"
+        self.ecom_root = self.samples_dir / "Ecommerce_Sales"
+
+    def test_read_reports_false_skips_report_ingestion(self):
+        from pbip_doc.codebase_scanner import CodebaseScanner
+        from pbip_doc.docgen import HtmlDocGenerator
+
+        # 1. Sample workspace with read_reports=False -> no reports ingested in graph
+        cfg = DocGenConfig(read_reports=False)
+        scanner = CodebaseScanner(self.ecom_root, config=cfg)
+        scan_result = scanner.scan(populate_symbols=True)
+
+        self.assertEqual(len(scan_result.reports), 0)
+        self.assertEqual(len(scan_result.models), 1)
+        ecom_model = scan_result.get_model("Ecommerce_Sales")
+        self.assertIsNotNone(ecom_model)
+        self.assertEqual(ecom_model.bound_reports, [])
+        self.assertEqual(scan_result.get_downstream_reports(ecom_model.artifact_id), [])
+        self.assertEqual(ecom_model.model_obj.bound_reports_count, 0)
+
+        # Single-artifact generators must also respect read_reports=False
+        md_docs = MarkdownDocGenerator(cfg).generate_all_documents(str(self.ecom_root))
+        self.assertFalse(any(p.startswith("visuals/") for p in md_docs))
+        self.assertIn("**Bound Reports**: `0`", md_docs["README.md"])
+
+        html_docs = HtmlDocGenerator(cfg).generate_all_documents(str(self.ecom_root))
+        self.assertFalse(any(p.startswith("visuals/") for p in html_docs))
+
+        # 2. Direct .Report target with read_reports=False -> skipped without ingestion
+        rep_dir = self.ecom_root / "Ecommerce Sales.Report"
+        direct_rep_scan = CodebaseScanner(rep_dir, config=DocGenConfig(read_reports=False)).scan(populate_symbols=True)
+        self.assertEqual(len(direct_rep_scan.reports), 0)
+
+        # 3. Direct .SemanticModel target and synthetic workspace with read_models=False -> models skipped
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            m_dir = tmp_path / "Sales.SemanticModel" / "definition"
+            m_dir.mkdir(parents=True)
+            (m_dir / "model.tmdl").write_text("model Model\n\tculture: en-US\n", encoding="utf-8")
+            (m_dir / "tables").mkdir()
+            (m_dir / "tables" / "Orders.tmdl").write_text(
+                "table Orders\n\tcolumn OrderID\n\t\tdataType: int64\n",
+                encoding="utf-8",
+            )
+
+            r_dir = tmp_path / "Sales.Report" / "definition"
+            r_dir.mkdir(parents=True)
+            (r_dir / "definition.pbir").write_text(
+                json.dumps({"version": "4.0", "datasetReference": {"byPath": {"path": "../Sales.SemanticModel"}}}),
+                encoding="utf-8",
+            )
+            (r_dir / "pages").mkdir()
+
+            scan_no_reports = CodebaseScanner(tmp_path, config=DocGenConfig(read_reports=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_no_reports.models), 1)
+            self.assertEqual(len(scan_no_reports.reports), 0)
+
+            scan_no_models = CodebaseScanner(tmp_path, config=DocGenConfig(read_models=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_no_models.models), 0)
+            self.assertEqual(len(scan_no_models.reports), 1)
+
+    def test_read_reports_true_include_reports_false_preserves_graph_omits_report_catalog(self):
+        from pbip_doc.codebase_scanner import CodebaseScanner
+        from pbip_doc.docgen import WorkspaceDocGenerator
+
+        cfg = DocGenConfig(read_reports=True, include_reports=False)
+        self.assertTrue(cfg.read_reports)
+        self.assertFalse(cfg.include_reports)
+        self.assertTrue(cfg.include_models)
+        self.assertTrue(cfg.include_etl)
+        self.assertFalse(hasattr(cfg, "include_report_catalog"))
+        self.assertFalse(hasattr(cfg, "include_model_catalog"))
+        self.assertFalse(hasattr(cfg, "include_dataflow"))
+        self.assertFalse(hasattr(cfg, "include_etl_catalog"))
+
+        scan_result = CodebaseScanner(self.ecom_root, config=cfg).scan(populate_symbols=True)
+        self.assertEqual(len(scan_result.reports), 1)
+        ecom_model = scan_result.get_model("Ecommerce_Sales")
+        self.assertIsNotNone(ecom_model)
+        downstream = scan_result.get_downstream_reports(ecom_model.artifact_id)
+        self.assertEqual(len(downstream), 1)
+        self.assertEqual(downstream[0]["report"].name, "Ecommerce Sales")
+
+        ws_gen = WorkspaceDocGenerator(cfg)
+        self.assertFalse(ws_gen.publication_scope.is_report_published())
+        self.assertFalse(ws_gen.publication_scope.is_report_published("Ecommerce Sales"))
+        self.assertFalse(ws_gen.publication_scope.report_catalog)
+        self.assertTrue(ws_gen.publication_scope.model_catalog)
+
+        # Markdown: reports/ files omitted, Reports & Dashboards Inventory omitted, downstream name kept without 404 link
+        md_docs = ws_gen.generate_all_markdown_documents(scan_result)
+        self.assertFalse(any(p.startswith("reports/") for p in md_docs))
+        root_md = md_docs["README.md"]
+        self.assertNotIn("## Reports & Dashboards Inventory", root_md)
+        self.assertIn("**Ecommerce Sales**", root_md)
+        self.assertNotIn("](reports/Ecommerce_Sales/README.md)", root_md)
+
+        model_md = md_docs["models/Ecommerce_Sales/README.md"]
+        self.assertIn("**Bound Reports**: `1`", model_md)
+        self.assertIn("**Ecommerce Sales**", model_md)
+        self.assertNotIn("](../../reports/Ecommerce_Sales/README.md)", model_md)
+
+        # HTML: reports/ pages omitted, tab-reports omitted, zero broken <a> links to reports/
+        html_docs = ws_gen.generate_all_html_documents(scan_result)
+        self.assertFalse(any(p.startswith("reports/") for p in html_docs))
+        root_html = html_docs["index.html"]
+        self.assertNotIn('id="tab-reports"', root_html)
+        self.assertNotIn("Reports & Dashboards Inventory", root_html)
+        self.assertNotIn('href="reports/', root_html)
+
+        model_html = html_docs["models/Ecommerce_Sales/index.html"]
+        self.assertIn("Ecommerce Sales", model_html)
+        self.assertNotIn('href="../../reports/', model_html)
+
+    def test_cli_ingestion_and_publication_scope_flags_and_metadata(self):
+        from pbip_doc.cli import build_parser, _load_cli_config
+        from pbip_doc.docgen import PublicationScope
+
+        parser = build_parser()
+
+        args_rep = parser.parse_args(["docgen", "dummy_path", "--no-read-reports", "--no-reports"])
+        self.assertTrue(args_rep.no_read_reports)
+        self.assertTrue(args_rep.no_reports)
+        cfg_rep = _load_cli_config(args_rep)
+        self.assertFalse(cfg_rep.read_reports)
+        self.assertTrue(cfg_rep.read_models)
+        self.assertFalse(cfg_rep.include_reports)
+
+        scope_rep = PublicationScope.from_config(cfg_rep)
+        self.assertTrue(scope_rep.model_catalog)
+        self.assertFalse(scope_rep.report_catalog)
+        self.assertTrue(scope_rep.etl_catalog)
+        self.assertFalse(scope_rep.is_report_published("AnyReport"))
+
+        args_mod = parser.parse_args([
+            "docgen", "dummy_path", "--no-read-models", "--no-models", "--no-etl",
+        ])
+        cfg_mod = _load_cli_config(args_mod)
+        self.assertFalse(cfg_mod.read_models)
+        self.assertTrue(cfg_mod.read_reports)
+        self.assertFalse(cfg_mod.include_models)
+        self.assertFalse(cfg_mod.include_etl)
+
+        # Removed legacy flags are rejected cleanly
+        for removed_flag in (
+            "--no-visuals",
+            "--no-dataflow",
+            "--no-model-catalog",
+            "--no-report-catalog",
+            "--no-etl-catalog",
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(["docgen", "dummy_path", removed_flag])
+
+        scope_mod = PublicationScope.from_config(cfg_mod)
+        self.assertFalse(scope_mod.model_catalog)
+        self.assertTrue(scope_mod.report_catalog)
+        self.assertFalse(scope_mod.etl_catalog)
+
+        tmpl = DocGenConfig.get_template_dict()
+        descs = DocGenConfig.get_descriptions()
+        self.assertIn("read_models", tmpl)
+        self.assertIn("read_reports", tmpl)
+        self.assertTrue(tmpl["read_models"])
+        self.assertTrue(tmpl["read_reports"])
+        self.assertIn("read_models", descs)
+        self.assertIn("read_reports", descs)
+
+
+class TestIngestionAndPublicationScopeRefinements(unittest.TestCase):
+    """Covers DEV-085, DEV-086, DEV-087, and DEV-088 scope refinements."""
+
+    def setUp(self):
+        self.samples_dir = Path(__file__).resolve().parent.parent / "samples"
+        self.ecom_root = self.samples_dir / "Ecommerce_Sales"
+
+    def test_catalog_property_setters_apply_overrides_and_scoped_config(self):
+        from pbip_doc.cli import build_parser, main as cli_main
+
+        # 1. Direct orthogonal scope flags and rejection of pruned legacy aliases
+        cfg = DocGenConfig()
+        self.assertFalse(hasattr(cfg, "include_model_catalog"))
+        self.assertFalse(hasattr(cfg, "include_report_catalog"))
+        self.assertFalse(hasattr(cfg, "include_function_docs"))
+        self.assertFalse(hasattr(cfg, "include_visual_docs"))
+        self.assertFalse(hasattr(cfg, "include_expression_docs"))
+
+        cfg.apply_overrides({"include_models": False, "include_reports": False, "include_etl": False})
+        self.assertFalse(cfg.include_models)
+        self.assertFalse(cfg.include_reports)
+        self.assertFalse(cfg.include_etl)
+
+        # 2. apply_overrides handles canonical boolean strings & restores on True
+        cfg2 = DocGenConfig()
+        cfg2.apply_overrides({
+            "include_models": False,
+            "include_reports": "false",
+            "include_etl": "0",
+        })
+        self.assertFalse(cfg2.include_models)
+        self.assertFalse(cfg2.include_reports)
+        self.assertFalse(cfg2.include_etl)
+        cfg2.apply_overrides({"include_etl": True, "include_reports": True})
+        self.assertTrue(cfg2.include_etl)
+        self.assertTrue(cfg2.include_reports)
+
+        # 3. get_scoped_config handles overrides and local .pbip_doc.json cleanly
+        cfg3 = DocGenConfig(overrides={
+            "models/Sales*": {
+                "include_models": False,
+                "include_reports": False,
+            }
+        })
+        scoped = cfg3.get_scoped_config("models/SalesModel")
+        self.assertFalse(scoped.include_models)
+        self.assertFalse(scoped.include_reports)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / ".pbip_doc.json").write_text(
+                json.dumps({"include_etl": False}),
+                encoding="utf-8",
+            )
+            scoped_dir = DocGenConfig().get_scoped_config(tmp_path)
+            self.assertFalse(scoped_dir.include_etl)
+
+        # 4. CLI parser: --no-read-models / --no-read-reports only on docgen, removed from extract/inspect
+        parser = build_parser()
+        docgen_args = parser.parse_args(["docgen", "dummy", "--no-read-models", "--no-read-reports"])
+        self.assertTrue(docgen_args.no_read_models)
+        self.assertTrue(docgen_args.no_read_reports)
+
+        for subcmd in ("extract", "inspect"):
+            for flag in ("--no-read-models", "--no-read-reports"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        parser.parse_args([subcmd, "dummy", flag])
+
+        # 5. cli.main always generates unified Workspace layout under --no-read-reports and skips empty scope
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            out_1_1 = tmp_path / "out_1_1"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_1_1 = cli_main([
+                    "docgen", str(self.ecom_root), "-o", str(out_1_1), "-f", "both", "--no-read-reports",
+                ])
+            self.assertEqual(rc_1_1, 0)
+            self.assertTrue((out_1_1 / "markdown" / "README.md").is_file())
+            self.assertTrue((out_1_1 / "markdown" / "models").is_dir())
+            self.assertFalse((out_1_1 / "markdown" / "reports").exists())
+
+            # Workspace 1:2 (1 model + 2 reports) stays Workspace under --no-read-reports
+            ws_dir = tmp_path / "ws_1_2"
+            m_def = ws_dir / "Core.SemanticModel" / "definition"
+            m_def.mkdir(parents=True)
+            (m_def / "model.tmdl").write_text("model Model\n\tculture: en-US\n", encoding="utf-8")
+            (m_def / "tables").mkdir()
+            (m_def / "tables" / "Orders.tmdl").write_text("table Orders\n\tcolumn ID\n\t\tdataType: int64\n", encoding="utf-8")
+            for r_name in ("RepA", "RepB"):
+                r_def = ws_dir / f"{r_name}.Report" / "definition"
+                r_def.mkdir(parents=True)
+                (r_def / "definition.pbir").write_text(
+                    json.dumps({"version": "4.0", "datasetReference": {"byPath": {"path": "../Core.SemanticModel"}}}),
+                    encoding="utf-8",
+                )
+                (r_def / "pages").mkdir()
+
+            out_ws = tmp_path / "out_ws"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_ws = cli_main([
+                    "docgen", str(ws_dir), "-o", str(out_ws), "-f", "both", "--no-read-reports",
+                ])
+            self.assertEqual(rc_ws, 0)
+            self.assertTrue((out_ws / "markdown" / "README.md").is_file())
+            self.assertTrue((out_ws / "markdown" / "models" / "Core" / "README.md").is_file())
+            self.assertFalse((out_ws / "markdown" / "reports").exists())
+
+            # Direct .SemanticModel with --no-read-models exits cleanly without forcing WorkspaceDocGenerator
+            out_empty = tmp_path / "out_empty"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_empty = cli_main([
+                    "docgen", str(ws_dir / "Core.SemanticModel"), "-o", str(out_empty), "--no-read-models",
+                ])
+            self.assertEqual(rc_empty, 0)
+            self.assertFalse(out_empty.exists())
+
+    def test_single_model_consuming_reports_parity_when_include_reports_false(self):
+        from pbip_doc.docgen import HtmlDocGenerator
+        from pbip_doc.docgen.html.index import HtmlIndexBuilder
+        from pbip_doc.docgen.markdown.index import IndexDocBuilder
+        from pbip_doc.docgen.utils import resolve_bound_reports_count
+
+        fake_report = type("FakeReport", (), {"report_name": "SalesReport", "format": "PBIR", "pages": []})()
+        self.assertEqual(
+            resolve_bound_reports_count({"bound_reports_count": 0}, report_model=fake_report),
+            1,
+        )
+
+        cfg = DocGenConfig(read_reports=True, include_reports=False)
+
+        md_docs = MarkdownDocGenerator(cfg).generate_all_documents(str(self.ecom_root))
+        self.assertFalse(any(p.startswith("visuals/") for p in md_docs))
+        idx_md = md_docs["README.md"]
+        self.assertIn("**Bound Reports**: `1`", idx_md)
+        self.assertIn("## Consuming Reports (1)", idx_md)
+        self.assertIn("**Ecommerce Sales**", idx_md)
+        self.assertNotIn("](../../reports/", idx_md)
+        self.assertNotIn("](visuals/", idx_md)
+
+        html_docs = HtmlDocGenerator(cfg).generate_all_documents(str(self.ecom_root))
+        self.assertFalse(any(p.startswith("visuals/") for p in html_docs))
+        idx_html = html_docs["index.html"]
+        self.assertRegex(idx_html, r'Bound Reports</div>\s*<div class="kpi-value">1</div>')
+        self.assertIn("Consuming Reports (1)", idx_html)
+        self.assertIn("<strong>Ecommerce Sales</strong>", idx_html)
+        self.assertNotIn('href="../../reports/', idx_html)
+        self.assertNotIn('href="visuals/', idx_html)
+
+        # Builders do not synthesize fallback ../../reports/... links when md_url/html_url is omitted
+        raw_model = {
+            "model_name": "DummyModel",
+            "tables": [],
+            "measures": [],
+            "bound_reports_info": [{"name": "ExecRep", "format": "PBIR", "pages_count": 2, "is_direct": True}],
+        }
+        md_built = IndexDocBuilder(raw_model, DocGenConfig()).build_markdown()
+        self.assertIn("**ExecRep**", md_built)
+        self.assertNotIn("../../reports/", md_built)
+        html_built = HtmlIndexBuilder(raw_model, DocGenConfig()).build_content()
+        self.assertIn("<strong>ExecRep</strong>", html_built)
+        self.assertNotIn("../../reports/", html_built)
+
+    def test_direct_pbir_enhanced_and_pbip_ingestion_scope(self):
+        from pbip_doc.codebase_scanner import CodebaseScanner
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # 1. PBIR-Enhanced report folder WITHOUT .report suffix
+            custom_rep_dir = tmp_path / "CustomReportDir"
+            custom_def = custom_rep_dir / "definition"
+            (custom_def / "pages" / "page1").mkdir(parents=True)
+            (custom_def / "definition.pbir").write_text(
+                json.dumps({"version": "4.0", "datasetReference": {"byPath": {"path": "../SalesModel.SemanticModel"}}}),
+                encoding="utf-8",
+            )
+            (custom_def / "report.json").write_text(json.dumps({}), encoding="utf-8")
+            (custom_def / "pages" / "page1" / "page.json").write_text(
+                json.dumps({"name": "page1", "displayName": "Page 1"}),
+                encoding="utf-8",
+            )
+
+            # 2. Semantic Model sibling
+            model_dir = tmp_path / "SalesModel.SemanticModel"
+            m_def = model_dir / "definition"
+            (m_def / "tables").mkdir(parents=True)
+            (m_def / "model.tmdl").write_text("model Model\n\tculture: en-US\n", encoding="utf-8")
+            (m_def / "tables" / "Orders.tmdl").write_text(
+                "table Orders\n\tcolumn OrderID\n\t\tdataType: int64\n",
+                encoding="utf-8",
+            )
+
+            # 3. Direct .pbip project file and standalone .bim
+            pbip_file = tmp_path / "Sales.pbip"
+            pbip_file.write_text(
+                json.dumps({"version": "1.0", "artifacts": [{"report": {"path": "CustomReportDir"}}]}),
+                encoding="utf-8",
+            )
+            bim_file = tmp_path / "Standalone.bim"
+            bim_file.write_text(
+                json.dumps({"name": "StandaloneModel", "model": {"tables": [{"name": "T1", "columns": [{"name": "C1", "dataType": "int64"}]}]}}),
+                encoding="utf-8",
+            )
+
+            # Direct PBIR-Enhanced folder without .report suffix
+            scan_rep_on = CodebaseScanner(custom_rep_dir, config=DocGenConfig(read_reports=True)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_rep_on.reports), 1)
+            self.assertEqual(len(scan_rep_on.models), 0)
+
+            scan_rep_off = CodebaseScanner(custom_rep_dir, config=DocGenConfig(read_reports=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_rep_off.reports), 0)
+            self.assertEqual(len(scan_rep_off.models), 0)
+
+            # Direct .SemanticModel and .bim with read_models=False
+            scan_mod_off = CodebaseScanner(model_dir, config=DocGenConfig(read_models=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_mod_off.models), 0)
+            self.assertEqual(len(scan_mod_off.reports), 0)
+
+            scan_bim_off = CodebaseScanner(bim_file, config=DocGenConfig(read_models=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_bim_off.models), 0)
+
+            # Direct .pbip with read_reports=False -> ingests model sibling only, skips report
+            scan_pbip_no_rep = CodebaseScanner(pbip_file, config=DocGenConfig(read_models=True, read_reports=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_pbip_no_rep.models), 1)
+            self.assertEqual(len(scan_pbip_no_rep.reports), 0)
+
+            # Direct .pbip with read_models=False -> ingests report only, skips model sibling
+            scan_pbip_no_mod = CodebaseScanner(pbip_file, config=DocGenConfig(read_models=False, read_reports=True)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_pbip_no_mod.models), 0)
+            self.assertEqual(len(scan_pbip_no_mod.reports), 1)
+
+            # Direct .pbip with both False -> clean empty scan
+            scan_pbip_none = CodebaseScanner(pbip_file, config=DocGenConfig(read_models=False, read_reports=False)).scan(populate_symbols=True)
+            self.assertEqual(len(scan_pbip_none.models), 0)
+            self.assertEqual(len(scan_pbip_none.reports), 0)
+            self.assertEqual(len(scan_pbip_none.pbips), 0)
+
+    def test_workspace_sidebar_and_kpis_respect_publication_scope(self):
+        from pbip_doc.codebase_scanner import DiscoveredModel, WorkspaceScanResult
+        from pbip_doc.docgen import WorkspaceDocGenerator
+        from pbip_doc.model_schema import PowerQueryLineageNode
+
+        root = Path("/workspace")
+        m_etl_obj = PBIPSemanticModel(
+            model_name="ModelWithEtl",
+            source_format="TMDL",
+            tables=[
+                TableDefinition(
+                    name="Orders",
+                    role=TableRole.FACT,
+                    classification_reasoning=TableRoleClassification(TableRole.FACT, 1.0),
+                    source_type="PowerQuery",
+                ),
+            ],
+            expressions=[
+                PowerQueryLineageNode(
+                    query_name="Staging_Orders",
+                    target_table=None,
+                    full_m_expression="let Source = 1 in Source",
+                    is_staging=True,
+                ),
+            ],
+        )
+        m_etl = DiscoveredModel(
+            name="ModelWithEtl",
+            path=root / "etl_domain" / "ModelWithEtl.SemanticModel",
+            rel_path="etl_domain/ModelWithEtl.SemanticModel",
+            raw_name="ModelWithEtl.SemanticModel",
+            model_format="TMDL",
+            tables=["Orders"],
+            table_roles={"Orders": "FACT"},
+            expressions=["Staging_Orders"],
+            model_obj=m_etl_obj,
+        )
+
+        m_dax_obj = PBIPSemanticModel(
+            model_name="ModelDaxOnly",
+            source_format="TMDL",
+            tables=[
+                TableDefinition(
+                    name="CalcSummary",
+                    role=TableRole.PARAMETER_UTILITY,
+                    classification_reasoning=TableRoleClassification(TableRole.PARAMETER_UTILITY, 1.0),
+                    source_type="CalculatedTable",
+                ),
+            ],
+            measures=[
+                MeasureDefinition(name="TotalCalc", table="CalcSummary", dax_expression="1"),
+            ],
+            expressions=[],
+        )
+        m_dax = DiscoveredModel(
+            name="ModelDaxOnly",
+            path=root / "dax_only_domain" / "ModelDaxOnly.SemanticModel",
+            rel_path="dax_only_domain/ModelDaxOnly.SemanticModel",
+            raw_name="ModelDaxOnly.SemanticModel",
+            model_format="TMDL",
+            tables=["CalcSummary"],
+            table_roles={"CalcSummary": "PARAMETER_UTILITY"},
+            measures={"TotalCalc": "CalcSummary"},
+            expressions=[],
+            model_obj=m_dax_obj,
+        )
+
+        scan = WorkspaceScanResult(
+            root_path=root,
+            models={m_etl.artifact_id: m_etl, m_dax.artifact_id: m_dax},
+            reports={},
+        )
+
+        # 1. Folder grouping with include_models=False, include_etl=True
+        cfg_folder = DocGenConfig(include_models=False, include_etl=True, workspace_grouping="folder")
+        ws_folder = WorkspaceDocGenerator(cfg_folder)
+
+        md_docs = ws_folder.generate_all_markdown_documents(scan)
+        root_md = md_docs["README.md"]
+        self.assertIn("| **Semantic Models** | `0` |", root_md)
+        self.assertIn("| **Physical Tables** | `0` |", root_md)
+        self.assertIn("| **Business Measures** | `0` |", root_md)
+        self.assertNotIn("## Semantic Models Inventory", root_md)
+
+        html_docs = ws_folder.generate_all_html_documents(scan)
+        root_html = html_docs["index.html"]
+        self.assertRegex(root_html, r'Semantic Models</div>\s*<div class="kpi-value">0</div>')
+        self.assertRegex(root_html, r'Physical Tables</div>\s*<div class="kpi-value">0</div>')
+        self.assertRegex(root_html, r'Business Measures</div>\s*<div class="kpi-value">0</div>')
+        self.assertNotIn('id="tab-models"', root_html)
+        self.assertNotIn("Model Overview", root_html)
+
+        # Sidebar contains etl_domain (with ETL items), omits empty dax_only_domain folder
+        sidebar_part = root_html.split('<nav class="sidebar-nav">', 1)[1].split("</nav>", 1)[0]
+        self.assertIn("etl_domain", sidebar_part)
+        self.assertIn("Staging_Orders", sidebar_part)
+        self.assertNotIn("dax_only_domain", sidebar_part)
+        self.assertNotIn("ModelDaxOnly", sidebar_part)
+
+        # 2. Flat grouping with include_models=False, include_etl=True -> Semantic Models badge is 0
+        cfg_flat = DocGenConfig(include_models=False, include_etl=True, workspace_grouping="flat")
+        ws_flat = WorkspaceDocGenerator(cfg_flat)
+        html_flat = ws_flat.generate_all_html_documents(scan)["index.html"]
+        sidebar_flat = html_flat.split('<nav class="sidebar-nav">', 1)[1].split("</nav>", 1)[0]
+        self.assertRegex(sidebar_flat, r'<span>Semantic Models</span>\s*<span class="sidebar-badge">0</span>')
+        self.assertIn("Staging_Orders", sidebar_flat)
+        self.assertNotIn("ModelDaxOnly", sidebar_flat)
+        self.assertNotIn("Model Overview", sidebar_flat)
+
+    def test_no_nested_same_quote_inside_fstrings(self):
+        """Guard test: forbids PEP 701 quote reuse inside f-string {...} for Python 3.8-3.11 & highlighter compat."""
+        import ast
+        import tokenize
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        scan_roots = [repo_root / "pbip-doc-gen", repo_root / "pbip-doc-skill"]
+        violations = []
+
+        for s_root in scan_roots:
+            if not s_root.exists():
+                continue
+            for py_file in sorted(s_root.rglob("*.py")):
+                if any(part in ("__pycache__", ".venv", "build") for part in py_file.parts):
+                    continue
+                src_text = py_file.read_text(encoding="utf-8")
+                ast.parse(src_text, filename=str(py_file))
+
+                if hasattr(tokenize, "FSTRING_START"):
+                    with py_file.open("rb") as fh:
+                        tokens = list(tokenize.tokenize(fh.readline))
+                    stack = []
+                    for tok in tokens:
+                        if tok.type == tokenize.FSTRING_START:
+                            quote = tok.string.lstrip("fFrRuUbB")
+                            for outer_q, depth, f_line in stack:
+                                if depth > 0 and outer_q[0] in quote:
+                                    rel = py_file.relative_to(repo_root).as_posix()
+                                    violations.append(
+                                        f"{rel}:{tok.start[0]} (f-start line {f_line}, outer={outer_q!r}): {tok.string}"
+                                    )
+                            stack.append((quote, 0, tok.start[0]))
+                        elif tok.type == tokenize.FSTRING_END:
+                            if stack:
+                                stack.pop()
+                        elif stack:
+                            cur_q, cur_depth, cur_line = stack[-1]
+                            if tok.type == tokenize.OP and tok.string == "{":
+                                stack[-1] = (cur_q, cur_depth + 1, cur_line)
+                            elif tok.type == tokenize.OP and tok.string == "}":
+                                stack[-1] = (cur_q, max(0, cur_depth - 1), cur_line)
+                            elif tok.type in (tokenize.STRING, tokenize.FSTRING_MIDDLE):
+                                for outer_q, depth, f_line in stack:
+                                    if depth > 0 and outer_q[0] in tok.string:
+                                        rel = py_file.relative_to(repo_root).as_posix()
+                                        violations.append(
+                                            f"{rel}:{tok.start[0]} (f-start line {f_line}, outer={outer_q!r}): {tok.string}"
+                                        )
+
+        self.assertEqual(violations, [], msg="PEP 701 nested f-string quotes found:\n" + "\n".join(violations))
+
+    def test_arc019_upstream_semantic_model_etl_lineage_and_markdown(self):
+        """ARC-019: Canonical remote model metadata, cross-linking, Dataflow Overview, and ETL Expression Markdown."""
+        from pbip_doc.codebase_scanner import CodebaseScanner
+        from pbip_doc.docgen.config import DocGenConfig
+        from pbip_doc.docgen.markdown.expression import ExpressionDocBuilder
+        from pbip_doc.docgen.markdown.dataflow import DataflowDocBuilder
+        from pbip_doc.docgen.link_resolver import PublicationScope
+        from pbip_doc.docgen.route_manifest import RouteManifest
+        from pbip_doc.model_schema import (
+            MeasureDefinition,
+            TableDefinition,
+            TableRole,
+            TableRoleClassification,
+        )
+
+        # 1. Domain parsing: Power BI Semantic Model + DirectQuery to AS + InheritedEntity reconciliation
+        parser = PBIPParser()
+        t_inherited = TableDefinition(
+            name="Fact_Sales",
+            role=TableRole.UNKNOWN,
+            classification_reasoning=TableRoleClassification(TableRole.UNKNOWN, 0.0),
+            source_type="InheritedEntity",
+            is_inherited=True,
+            inherited_entity_name="Fact_Sales",
+            inherited_expression_source="DirectQuery to AS - Corporate_DW",
+        )
+        m_ext = MeasureDefinition(
+            name="Total Sales",
+            table="Fact_Sales",
+            dax_expression='EXTERNALMEASURE("Total Sales", INTEGER, "DirectQuery to AS - Corporate_DW")',
+            is_inherited=True,
+            is_external_measure=True,
+        )
+        raw_exprs = {
+            "DirectQuery to AS - Corporate_DW": {
+                "m_code": 'let Source = AnalysisServices.Database("powerbi://api.powerbi.com/v1.0/myorg/Corp", "Corporate_DW") in Source',
+                "target_table": None,
+                "is_staging": True,
+            }
+        }
+        model = parser.resolve_semantic_model(
+            model_name="Composite_Sales",
+            tables=[t_inherited],
+            relationships=[],
+            measures=[m_ext],
+            raw_power_query_expressions=raw_exprs,
+        )
+        model_dict = model.to_dict()
+
+        # Verify canonical PowerQuerySource fields & downstream_tables link
+        self.assertEqual(len(model.expressions), 1)
+        dq_expr = model.expressions[0]
+        self.assertIn("Fact_Sales", dq_expr.downstream_tables)
+        self.assertEqual(len(dq_expr.root_sources), 1)
+        src = dq_expr.root_sources[0]
+        self.assertEqual(src.source_type, "POWERBI_SEMANTIC_MODEL")
+        self.assertTrue(src.is_remote_model)
+        self.assertEqual(src.target_model_name, "Corporate_DW")
+        self.assertIn("target_model_name", model_dict["expressions"][0]["root_sources"][0])
+        self.assertEqual(model_dict["expressions"][0]["root_sources"][0]["target_model_name"], "Corporate_DW")
+
+        # 2. Standalone Markdown (upstream NOT in workspace -> External / Remote, zero broken links)
+        cfg = DocGenConfig()
+        df_md_ext = DataflowDocBuilder(model_dict, cfg, project_name="Composite_Sales").build_markdown()
+        self.assertIn("Inherited Entity (DirectQuery)", df_md_ext)
+        self.assertIn("`Semantic Model`", df_md_ext)
+        self.assertIn("External / Remote", df_md_ext)
+        self.assertIn("Fact_Sales", df_md_ext)
+        self.assertIn("[Semantic Model: Corporate_DW]", df_md_ext)
+        self.assertIn("➔", df_md_ext)
+
+        expr_md_ext = ExpressionDocBuilder(
+            model_dict["expressions"][0], model_dict, cfg, project_name="Composite_Sales"
+        ).build_markdown()
+        self.assertIn("**Upstream Semantic Model**", expr_md_ext)
+        self.assertIn("External / Remote", expr_md_ext)
+        self.assertIn("Power BI / Fabric Semantic Model", expr_md_ext)
+        self.assertIn("Inherited Tables Fed (1)", expr_md_ext)
+        self.assertIn("External Measures Linked", expr_md_ext)
+
+        # 3. Workspace cross-linking via CodebaseScanner + RouteManifest -> deterministic relative link
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            up_dir = root / "Corporate_DW.SemanticModel" / "definition" / "tables"
+            up_dir.mkdir(parents=True)
+            (root / "Corporate_DW.SemanticModel" / "definition" / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+            (up_dir / "Fact_Sales.tmdl").write_text(
+                "table Fact_Sales\n\tcolumn Amount\n\t\tdataType: decimal\n\tpartition Fact_Sales = m\n\t\tsource =\n\t\t\tlet Source = Sql.Database(\"srv\", \"dw\") in Source\n",
+                encoding="utf-8",
+            )
+            comp_dir = root / "Composite_Sales.SemanticModel" / "definition"
+            (comp_dir / "tables").mkdir(parents=True)
+            (comp_dir / "model.tmdl").write_text("model Model\n", encoding="utf-8")
+            (comp_dir / "expressions.tmdl").write_text(
+                "expression 'DirectQuery to AS - Corporate_DW' =\n\tlet\n\t\tSource = AnalysisServices.Database(\"powerbi://api.powerbi.com/v1.0/myorg/Corp\", \"Corporate_DW\")\n\tin\n\t\tSource\n",
+                encoding="utf-8",
+            )
+            (comp_dir / "tables" / "Fact_Sales.tmdl").write_text(
+                "table Fact_Sales\n\tmeasure 'Total Sales' = EXTERNALMEASURE(\"Total Sales\", INTEGER, \"DirectQuery to AS - Corporate_DW\")\n\tcolumn Amount\n\t\tdataType: decimal\n\tpartition Fact_Sales = entity\n\t\tmode: directQuery\n\t\texpressionSource: 'DirectQuery to AS - Corporate_DW'\n",
+                encoding="utf-8",
+            )
+
+            scan = CodebaseScanner(root, cfg).scan(populate_symbols=True)
+            comp_dm = scan.get_model("Composite_Sales")
+            self.assertIsNotNone(comp_dm)
+            self.assertIsNotNone(comp_dm.model_obj)
+            # Check target_model_slug resolved on expr.root_sources AND table.root_data_sources
+            self.assertEqual(comp_dm.model_obj.expressions[0].root_sources[0].target_model_slug, "Corporate_DW")
+            self.assertEqual(comp_dm.model_obj.tables[0].root_data_sources[0].target_model_slug, "Corporate_DW")
+
+            manifest = RouteManifest.build(
+                scan_result=scan,
+                scope=PublicationScope.from_config(cfg),
+                config=cfg,
+                is_workspace=True,
+            )
+            comp_dict = comp_dm.model_obj.to_dict()
+            df_md_ws = DataflowDocBuilder(comp_dict, cfg, project_name="Composite_Sales", route_manifest=manifest).build_markdown()
+            self.assertIn("[**Corporate_DW**](../../Corporate_DW/README.md)", df_md_ws)
+            self.assertIn("[Semantic Model: Corporate_DW](../../Corporate_DW/README.md)", df_md_ws)
+
+            expr_md_ws = ExpressionDocBuilder(
+                comp_dict["expressions"][0], comp_dict, cfg, project_name="Composite_Sales", route_manifest=manifest
+            ).build_markdown()
+            self.assertIn("**Upstream Semantic Model**: [**Corporate_DW**](../../Corporate_DW/README.md)", expr_md_ws)
+            self.assertIn("../../Corporate_DW/tables/Fact_Sales.md", expr_md_ws)
+
+    def test_dev086_dev087_function_canonical_metadata_and_markdown_table_sanitization(self):
+        """DEV-086 & DEV-087: FunctionDefinition canonical fields, case-insensitive lookup, Variant default, and MD cell escaping."""
+        from pbip_doc.docgen.config import DocGenConfig
+        from pbip_doc.docgen.markdown.function import FunctionDocBuilder
+        from pbip_doc.docgen.markdown.measure import MeasureDocBuilder
+        from pbip_doc.docgen.utils import escape_markdown_table_cell, resolve_function_metadata
+        from pbip_doc.model_schema import FunctionDefinition, FunctionParameter
+
+        # 1. FunctionDefinition __post_init__ computes parameters_signature and normalizes return_type to Variant
+        fn_auto = FunctionDefinition(
+            name="fx_AutoSig",
+            expression="x + y",
+            parameters=[
+                FunctionParameter(name="x", data_type="double"),
+                FunctionParameter(name="y", data_type="double", is_optional=True, default_value="0"),
+            ],
+            return_type="",
+            model_name="Finance_Model",
+        )
+        self.assertEqual(fn_auto.parameters_signature, "(x: double, y: double = 0)")
+        self.assertEqual(fn_auto.return_type, "Variant")
+        self.assertEqual(fn_auto.model_name, "Finance_Model")
+
+        fn_empty = FunctionDefinition(name="fx_NoParams", expression="1", return_type=None)
+        self.assertEqual(fn_empty.parameters_signature, "()")
+        self.assertEqual(fn_empty.return_type, "Variant")
+
+        # 2. resolve_function_metadata: Dumb Renderer (no parameters reconstruction), Variant default, case-insensitive lookup
+        model_dict = {
+            "model_name": "Corp_Model",
+            "tables": [{"name": "Sales", "columns": []}],
+            "functions": [
+                {
+                    "name": "fx_CaseTest",
+                    "parameters_signature": "(a: int,\nb: text | null)",
+                    "return_type": "",
+                    "model_name": "Corp | Model\nProd",
+                },
+                {
+                    "name": "fx_NoSigFixture",
+                    "parameters": [{"name": "legacy_param", "data_type": "int"}],
+                    "return_type": "INT",
+                },
+                {
+                    "name": "fx_Caller",
+                    "parameters_signature": "(v: double)",
+                    "return_type": "DOUBLE",
+                    "model_name": "Corp_Model",
+                    "referenced_functions": ["FX_CASETEST"],
+                    "downstream_functions": ["fx_CaseTest"],
+                },
+            ],
+            "measures": [],
+        }
+
+        # Case-insensitive lookup + empty return_type -> "Variant"
+        meta_ci = resolve_function_metadata(model_dict, "FX_CASETEST")
+        self.assertEqual(meta_ci["return_type"], "Variant")
+        self.assertEqual(meta_ci["parameters_signature"], "(a: int,\nb: text | null)")
+        self.assertEqual(meta_ci["model_name"], "Corp | Model\nProd")
+
+        # Dumb renderer does not reconstruct signature from parameters in docgen
+        meta_nosig = resolve_function_metadata(model_dict, "fx_NoSigFixture")
+        self.assertEqual(meta_nosig["parameters_signature"], "()")
+        self.assertEqual(meta_nosig["return_type"], "INT")
+
+        # Absent function -> "—"
+        meta_missing = resolve_function_metadata(model_dict, "fx_DoesNotExist")
+        self.assertEqual(meta_missing["return_type"], "—")
+        self.assertEqual(meta_missing["parameters_signature"], "()")
+
+        # 3. Markdown cell escaping in FunctionDocBuilder & MeasureDocBuilder (no broken newlines or unescaped pipes)
+        self.assertEqual(escape_markdown_table_cell("a | b\r\nc\nd"), "a \\| b c d")
+
+        fn_md = FunctionDocBuilder(model_dict["functions"][2], model_dict, DocGenConfig(), project_name="Corp_Model").build_markdown()
+        self.assertIn("| Function | Parameters | Return Type | Data Model |", fn_md)
+        expected_row_part = "| (a: int, b: text \\| null) | Variant | Corp \\| Model Prod |"
+        self.assertIn(expected_row_part, fn_md)
+
+        meas_data = {
+            "name": "SafeKPI",
+            "table": "Sales",
+            "dax_expression": "fx_CaseTest(1, \"ok\")",
+            "referenced_functions": ["FX_CASETEST"],
+            "direct_measure_dependencies": [],
+            "all_upstream_measures": [],
+            "downstream_measures": [],
+        }
+        meas_md = MeasureDocBuilder(meas_data, model_dict, DocGenConfig(), project_name="Corp_Model").build_markdown()
+        self.assertIn(expected_row_part, meas_md)
+
+    def test_dev092_str_enum_leak_and_table_ref_zero404_guard(self):
+        """DEV-092: (str, Enum).__str__ prevents TableRole.<VAL> leaks on Python >= 3.11 and guards _format_table_ref_* when target_tbl is None."""
+        from pbip_doc.docgen.config import DocGenConfig
+        from pbip_doc.docgen.markdown.expression import ExpressionDocBuilder
+        from pbip_doc.docgen.markdown.dataflow import DataflowDocBuilder
+        from pbip_doc.docgen.html.expression import HtmlExpressionBuilder
+        from pbip_doc.docgen.link_resolver import PublicationScope
+        from pbip_doc.docgen.route_manifest import RouteManifest
+        from pbip_doc.model_schema import Cardinality, CrossFilterDirection, TableRole
+
+        # 1. All (str, Enum) classes in model_schema.py format to their string value (never ClassName.MEMBER)
+        for enum_cls in (TableRole, Cardinality, CrossFilterDirection):
+            for member in enum_cls:
+                self.assertEqual(str(member), member.value)
+                self.assertEqual(f"{member}", member.value)
+                self.assertNotIn(enum_cls.__name__, f"{member}")
+
+        # 2. DataflowDocBuilder & ExpressionDocBuilder Markdown never leak 'TableRole.'
+        cfg = DocGenConfig()
+        model_dict = {
+            "model_name": "EnumTestModel",
+            "tables": [
+                {
+                    "name": "DimCustomer",
+                    "role": TableRole.DIMENSION,
+                    "is_inherited": False,
+                    "power_query_lineage": {
+                        "query_name": "DimCustomer",
+                        "steps": [{"step_name": "Source", "expression_preview": "Sql.Database(...)"}],
+                        "direct_dependencies": [],
+                    },
+                    "root_data_sources": [],
+                },
+                {
+                    "name": "FactSales",
+                    "role": TableRole.FACT,
+                    "is_inherited": False,
+                    "power_query_lineage": {
+                        "query_name": "FactSales",
+                        "steps": [{"step_name": "Source", "expression_preview": "Sql.Database(...)"}],
+                        "direct_dependencies": [],
+                    },
+                    "root_data_sources": [],
+                },
+            ],
+            "expressions": [
+                {
+                    "query_name": "DimCustomer",
+                    "target_table": "DimCustomer",
+                    "is_staging": False,
+                    "full_m_expression": "let Source = 1 in Source",
+                    "steps": [],
+                    "direct_dependencies": [],
+                    "all_upstream_queries": [],
+                    "downstream_queries": [],
+                    "downstream_tables": ["DimCustomer"],
+                    "root_sources": [],
+                }
+            ],
+            "relationships": [],
+            "measures": [],
+            "functions": [],
+        }
+
+        df_md = DataflowDocBuilder(model_dict, cfg, project_name="EnumTestModel").build_markdown()
+        self.assertNotIn("TableRole.", df_md)
+        self.assertIn("`DIMENSION`", df_md)
+        self.assertIn("`FACT`", df_md)
+
+        expr_md = ExpressionDocBuilder(
+            model_dict["expressions"][0], model_dict, cfg, project_name="EnumTestModel"
+        ).build_markdown()
+        self.assertNotIn("TableRole.", expr_md)
+
+        # 3. _format_table_ref_md & _format_table_ref_html Zero-404 guard when target_tbl is None
+        expr_with_missing = {
+            "query_name": "q_Orphan",
+            "target_table": None,
+            "is_staging": True,
+            "full_m_expression": "let Source = 1 in Source",
+            "steps": [],
+            "direct_dependencies": [],
+            "all_upstream_queries": [],
+            "downstream_queries": [],
+            "downstream_tables": ["AbsentTable"],
+            "root_sources": [],
+        }
+        md_builder_no_manifest = ExpressionDocBuilder(
+            expr_with_missing, model_dict, cfg, project_name="EnumTestModel"
+        )
+        html_builder_no_manifest = HtmlExpressionBuilder(
+            expr_with_missing, model_dict, cfg, project_name="EnumTestModel"
+        )
+
+        # Without route_manifest, absent table must degrade to plain code (Zero-404)
+        self.assertEqual(md_builder_no_manifest._format_table_ref_md("AbsentTable"), "`AbsentTable`")
+        self.assertEqual(html_builder_no_manifest._format_table_ref_html("AbsentTable"), "<code>AbsentTable</code>")
+        downstream_md = md_builder_no_manifest.build_markdown()
+        self.assertNotIn("AbsentTable.md", downstream_md)
+
+        # With route_manifest that does NOT contain AbsentTable, still no link
+        manifest = RouteManifest.build(
+            model=model_dict,
+            scope=PublicationScope.from_config(cfg),
+            config=cfg,
+            is_workspace=False,
+        )
+        md_builder_with_manifest = ExpressionDocBuilder(
+            expr_with_missing, model_dict, cfg, project_name="EnumTestModel", route_manifest=manifest
+        )
+        html_builder_with_manifest = HtmlExpressionBuilder(
+            expr_with_missing, model_dict, cfg, project_name="EnumTestModel", route_manifest=manifest
+        )
+        self.assertEqual(md_builder_with_manifest._format_table_ref_md("AbsentTable"), "`AbsentTable`")
+        self.assertEqual(html_builder_with_manifest._format_table_ref_html("AbsentTable"), "<code>AbsentTable</code>")
+
+        # When route_manifest explicitly confirms a route for a table absent from model['tables'], link IS emitted
+        minimal_model = {"model_name": "EnumTestModel", "tables": [], "expressions": [], "measures": []}
+        md_builder_route_ok = ExpressionDocBuilder(
+            expr_with_missing, minimal_model, cfg, project_name="EnumTestModel", route_manifest=manifest
+        )
+        html_builder_route_ok = HtmlExpressionBuilder(
+            expr_with_missing, minimal_model, cfg, project_name="EnumTestModel", route_manifest=manifest
+        )
+        self.assertEqual(md_builder_route_ok._format_table_ref_md("DimCustomer"), "[DimCustomer](../tables/DimCustomer.md)")
+        self.assertEqual(
+            html_builder_route_ok._format_table_ref_html("DimCustomer"),
+            '<a href="../tables/DimCustomer.html"><code>DimCustomer</code></a>',
+        )
 
 
 if __name__ == "__main__":

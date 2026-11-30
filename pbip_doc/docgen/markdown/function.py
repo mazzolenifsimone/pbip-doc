@@ -1,23 +1,29 @@
 """
-Modular Markdown Document Generator for DAX User-Defined Functions (UDFs).
-Follows the unified Section-Driven modular architecture.
-Optimized for dual consumption: human readability + AI RAG semantic search.
-100% Python Standard Library.
+DAX User-Defined Function (UDF) Markdown Document Builder.
+
+Owns: FunctionDocBuilder (per-UDF Markdown documentation with signature, parameters, DAX code, and consumers).
+Inputs: Function dict, canonical semantic model dict, DocGenConfig, optional RouteManifest.
+Outputs: Modular Markdown document with YAML frontmatter for a single DAX UDF.
+Depends on: docgen.config, docgen.link_resolver, docgen.section_engine, docgen.layout_engine, docgen.utils, dax_formatter.
 """
 
-from typing import Dict, Any, List, Optional
-from .config import DocGenConfig
-from .section_engine import DocSection, assemble_markdown_document
-from .layout_engine import render_document_markdown
-from .utils import (
+from typing import Dict, Any, Optional
+from ..config import DocGenConfig
+from ..link_resolver import LinkResolver
+from ..section_engine import DocSection
+from ..layout_engine import render_document_markdown
+from ..utils import (
+    WS_REL_ROOT_FROM_TABLE,
     format_yaml_frontmatter,
     sanitize_filename,
-    join_doc_path,
     clean_project_name,
     get_measure_lookup_map,
-    resolve_model_index_url,
+    resolve_remote_table_url,
+    resolve_function_metadata,
+    get_known_udf_names,
+    escape_markdown_table_cell,
 )
-from ..dax_formatter import format_dax
+from ...dax_formatter import format_dax
 
 
 class FunctionDocBuilder:
@@ -31,6 +37,7 @@ class FunctionDocBuilder:
         full_model: Dict[str, Any],
         config: Optional[DocGenConfig] = None,
         project_name: Optional[str] = None,
+        route_manifest: Optional[Any] = None,
     ):
         self.fn = function_data
         self.model = full_model
@@ -39,6 +46,17 @@ class FunctionDocBuilder:
             project_name or self.config.project_name or full_model.get("project_name") or full_model.get("model_name")
         )
         self.name = function_data.get("name", "UnnamedFunction")
+        self.route_manifest = route_manifest
+        self.link_resolver = LinkResolver.for_entity_builder(
+            self.config,
+            self.route_manifest,
+            "function",
+            self.name,
+            f"{self.config.clean_functions_subdir}/{sanitize_filename(self.name)}.md",
+            is_html=False,
+            model_data=self.model,
+            project_name=self.project_name,
+        )
         self.expression = function_data.get("expression", "")
         self.parameters = function_data.get("parameters", [])
         self.signature = function_data.get("parameters_signature", "()")
@@ -55,10 +73,11 @@ class FunctionDocBuilder:
             t for t in function_data.get("referenced_tables", [])
             if not self.config.is_table_excluded(t)
         ]
+        self.known_udfs = get_known_udf_names(full_model)
 
     def build_markdown(self) -> str:
         """Assembles all enabled modular sections into a pristine Markdown document according to document layout."""
-        frontmatter_str = self._build_frontmatter() if self.config.include_function_yaml_frontmatter else None
+        frontmatter_str = self._build_frontmatter() if self.config.include_yaml_frontmatter else None
         header_block = self._build_header_block()
 
         registry = {
@@ -73,6 +92,7 @@ class FunctionDocBuilder:
             "details": self._section_tech_specs,
             "tech_specs": self._section_tech_specs,
             "rag": self._section_rag,
+            "rag_context": self._section_rag,
         }
         return render_document_markdown(
             doc_type="function",
@@ -82,21 +102,6 @@ class FunctionDocBuilder:
             config=self.config,
 
         )
-
-    def _legacy_build_markdown(self) -> str:
-        """Assembles all enabled modular sections into a pristine Markdown document (deterministic section order)."""
-        frontmatter_str = self._build_frontmatter() if self.config.include_function_yaml_frontmatter else None
-        header_block = self._build_header_block()
-
-        sections = [
-            self._section_udf_definition(),
-            self._section_referenced_columns(),
-            self._section_upstream(),
-            self._section_downstream(),
-            self._section_tech_specs(),
-            self._section_rag(),
-        ]
-        return assemble_markdown_document(frontmatter_str, header_block, sections)
 
     def _build_frontmatter(self) -> str:
         """Constructs YAML frontmatter for RAG indexing and cataloging."""
@@ -112,8 +117,6 @@ class FunctionDocBuilder:
         else:
             tags.append("active_function")
 
-        param_names = [p.get("name") for p in self.parameters if p.get("name")]
-
         frontmatter_data = {
             "title": f"Function: {self.name}",
             "pbip_project": self.project_name,
@@ -122,19 +125,17 @@ class FunctionDocBuilder:
             "return_type": self.return_type,
             "parameters_count": len(self.parameters),
             "parameters_signature": self.signature,
-            "parameter_names": param_names,
             "downstream_measures_count": len(self.downstream_measures),
-            "downstream_measures": self.downstream_measures,
-            "downstream_functions": self.downstream_functions,
-            "referenced_functions": self.referenced_functions,
+            "downstream_functions_count": len(self.downstream_functions),
+            "referenced_functions_count": len(self.referenced_functions),
             "tags": tags,
         }
         return format_yaml_frontmatter(frontmatter_data)
 
     def _build_header_block(self) -> str:
         sig_display = f"`{self.name}{self.signature}`"
-        model_url = resolve_model_index_url(self.config, self.project_name, self.config.functions_subdir)
-        model_link = f"[{self.project_name}]({model_url})" if self.config.include_markdown_links else f"`{self.project_name}`"
+        model_url = self.link_resolver.resolve_model_overview_url()
+        model_link = f"[{self.project_name}]({model_url})" if model_url else f"`{self.project_name}`"
         return "\n".join([
             f"# Function: `{self.name}`",
             "",
@@ -167,7 +168,7 @@ class FunctionDocBuilder:
 
     # 1b. Parameters & Arguments
     def _section_parameters(self) -> Optional[DocSection]:
-        if not self.config.include_function_parameters_section or not self.parameters:
+        if not self.parameters:
             return None
 
         lines = [
@@ -194,14 +195,12 @@ class FunctionDocBuilder:
 
     # 1c. Implementation Formula
     def _section_dax_formula(self) -> Optional[DocSection]:
-        if not self.config.include_function_formula_section:
-            return None
-
         formatted_dax = format_dax(
             self.expression,
             name=self.name,
             entity_type="function",
             parameters_signature=self.signature,
+            known_udfs=self.known_udfs,
         )
         lines = [
             "## Implementation Formula",
@@ -231,6 +230,30 @@ class FunctionDocBuilder:
             content="\n\n".join(parts),
         )
 
+    def _format_table_link_md(self, tbl: str) -> str:
+        target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
+        tbl_pub = self.config.is_table_published(target_tbl) if target_tbl else True
+        if tbl_pub:
+            t_url = self.link_resolver.resolve_table_url(tbl, model_scoped=True)
+            return f"[{tbl}]({t_url})" if t_url else f"`{tbl}`"
+        ext_url = (
+            resolve_remote_table_url(
+                target_tbl,
+                tbl,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_TABLE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+            )
+            if target_tbl
+            else None
+        )
+        if ext_url:
+            return f"[{tbl}]({ext_url}) *(Inherited Entity)*"
+        return f"`{tbl}` *(Inherited Entity)*" if (target_tbl and target_tbl.get("is_inherited")) else f"`{tbl}`"
+
     # 2. Referenced Columns
     def _section_referenced_columns(self) -> DocSection:
         lines = [
@@ -241,45 +264,11 @@ class FunctionDocBuilder:
             for rc in self.referenced_cols:
                 tbl = rc.get("table", "")
                 col = rc.get("column", "")
-                clean_tbl = sanitize_filename(tbl)
-                target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
-                tbl_pub = self.config.is_table_published(target_tbl) if target_tbl else True
-                if tbl_pub and self.config.include_markdown_links:
-                    if self.config.base_doc_url:
-                        tables_sub = self.config.tables_subdir.strip("/\\")
-                        t_url = join_doc_path(self.config.base_doc_url, tables_sub, f"{clean_tbl}.md") if tables_sub else join_doc_path(self.config.base_doc_url, f"{clean_tbl}.md")
-                    else:
-                        t_url = f"../tables/{clean_tbl}.md"
-                    tbl_link = f"[{tbl}]({t_url})"
-                elif not tbl_pub:
-                    ext_url = self.config.resolve_external_table_url(target_tbl) if target_tbl else None
-                    if ext_url and self.config.include_markdown_links:
-                        tbl_link = f"[{tbl}]({ext_url}) *(Inherited Entity)*"
-                    else:
-                        tbl_link = f"`{tbl}` *(Inherited Entity)*" if (target_tbl and target_tbl.get("is_inherited")) else f"`{tbl}`"
-                else:
-                    tbl_link = f"`{tbl}`"
+                tbl_link = self._format_table_link_md(tbl)
                 lines.append(f"- Table {tbl_link} ➔ Column `{col}`")
         elif self.referenced_tables:
             for tbl in self.referenced_tables:
-                clean_tbl = sanitize_filename(tbl)
-                target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
-                tbl_pub = self.config.is_table_published(target_tbl) if target_tbl else True
-                if tbl_pub and self.config.include_markdown_links:
-                    if self.config.base_doc_url:
-                        tables_sub = self.config.tables_subdir.strip("/\\")
-                        t_url = join_doc_path(self.config.base_doc_url, tables_sub, f"{clean_tbl}.md") if tables_sub else join_doc_path(self.config.base_doc_url, f"{clean_tbl}.md")
-                    else:
-                        t_url = f"../tables/{clean_tbl}.md"
-                    tbl_link = f"[{tbl}]({t_url})"
-                elif not tbl_pub:
-                    ext_url = self.config.resolve_external_table_url(target_tbl) if target_tbl else None
-                    if ext_url and self.config.include_markdown_links:
-                        tbl_link = f"[{tbl}]({ext_url}) *(Inherited Entity)*"
-                    else:
-                        tbl_link = f"`{tbl}` *(Inherited Entity)*" if (target_tbl and target_tbl.get("is_inherited")) else f"`{tbl}`"
-                else:
-                    tbl_link = f"`{tbl}`"
+                tbl_link = self._format_table_link_md(tbl)
                 lines.append(f"- Table {tbl_link}")
         else:
             lines.append("- *No physical columns or tables directly referenced.*")
@@ -299,15 +288,17 @@ class FunctionDocBuilder:
         ]
         if self.referenced_functions:
             lines.append("### Referenced UDF Functions:")
+            lines.append("")
+            lines.append("| Function | Parameters | Return Type | Data Model |")
+            lines.append("| :--- | :--- | :--- | :--- |")
             for fn_dep in self.referenced_functions:
-                sanitized = sanitize_filename(fn_dep)
-                if self.config.base_doc_url:
-                    fn_sub = self.config.functions_subdir.strip("/\\")
-                    fn_url = join_doc_path(self.config.base_doc_url, fn_sub, f"{sanitized}.md") if fn_sub else join_doc_path(self.config.base_doc_url, f"{sanitized}.md")
-                else:
-                    fn_url = f"{sanitized}.md"
-                link = f"[{fn_dep}]({fn_url})" if self.config.include_markdown_links else f"`{fn_dep}`"
-                lines.append(f"- {link}")
+                fn_meta = resolve_function_metadata(self.model, fn_dep, fallback_model_name=self.project_name)
+                fn_url = self.link_resolver.resolve_function_url(fn_dep, model_scoped=True)
+                fn_link = f"[{fn_dep}]({fn_url})" if fn_url else f"`{fn_dep}`"
+                sig_esc = escape_markdown_table_cell(fn_meta["parameters_signature"])
+                ret_esc = escape_markdown_table_cell(fn_meta["return_type"])
+                mod_esc = escape_markdown_table_cell(fn_meta["model_name"])
+                lines.append(f"| {fn_link} | {sig_esc} | {ret_esc} | {mod_esc} |")
         else:
             lines.append("- *No upstream UDF functions referenced.*")
 
@@ -320,9 +311,6 @@ class FunctionDocBuilder:
 
     # 4. Downstream Dependency
     def _section_downstream(self) -> Optional[DocSection]:
-        if not self.config.include_function_downstream_section:
-            return None
-
         total_downstream = len(self.downstream_measures) + len(self.downstream_functions)
         lines = [
             "## Downstream Impact Analysis (Where Used)",
@@ -351,30 +339,26 @@ class FunctionDocBuilder:
                 for m_name in sorted(self.downstream_measures):
                     m_info = measure_lookup.get(m_name, {})
                     tbl = m_info.get("table", "Model")
-                    clean_tbl = sanitize_filename(tbl)
                     depth = f"Depth {m_info.get('calculation_depth', 0)}"
-                    sanitized = sanitize_filename(m_name)
-                    if self.config.base_doc_url:
-                        meas_sub = self.config.measures_subdir.strip("/\\")
-                        m_url = join_doc_path(self.config.base_doc_url, meas_sub, clean_tbl, f"{sanitized}.md") if meas_sub else join_doc_path(self.config.base_doc_url, clean_tbl, f"{sanitized}.md")
-                    else:
-                        m_url = f"../measures/{clean_tbl}/{sanitized}.md"
-                    link = f"[`[{m_name}]`]({m_url})" if self.config.include_markdown_links else f"`[{m_name}]`"
-                    doc_link = f"[View Measure Document]({m_url})" if self.config.include_markdown_links else "—"
+                    m_url = self.link_resolver.resolve_measure_url(tbl, m_name, model_scoped=True)
+                    link = f"[`[{m_name}]`]({m_url})" if m_url else f"`[{m_name}]`"
+                    doc_link = f"[View Measure Document]({m_url})" if m_url else "—"
                     lines.append(f"| {link} | `{tbl}` | {depth} | {doc_link} |")
 
             if self.downstream_functions:
                 lines.append("")
                 lines.append(f"### Directly Dependent Functions ({len(self.downstream_functions)}):")
+                lines.append("")
+                lines.append("| Function | Parameters | Return Type | Data Model |")
+                lines.append("| :--- | :--- | :--- | :--- |")
                 for fn_child in sorted(self.downstream_functions):
-                    sanitized = sanitize_filename(fn_child)
-                    if self.config.base_doc_url:
-                        fn_sub = self.config.functions_subdir.strip("/\\")
-                        fn_url = join_doc_path(self.config.base_doc_url, fn_sub, f"{sanitized}.md") if fn_sub else join_doc_path(self.config.base_doc_url, f"{sanitized}.md")
-                    else:
-                        fn_url = f"{sanitized}.md"
-                    fn_link = f"[{fn_child}]({fn_url})" if self.config.include_markdown_links else f"`{fn_child}`"
-                    lines.append(f"- {fn_link}")
+                    fn_meta = resolve_function_metadata(self.model, fn_child, fallback_model_name=self.project_name)
+                    fn_url = self.link_resolver.resolve_function_url(fn_child, model_scoped=True)
+                    fn_link = f"[{fn_child}]({fn_url})" if fn_url else f"`{fn_child}`"
+                    sig_esc = escape_markdown_table_cell(fn_meta["parameters_signature"])
+                    ret_esc = escape_markdown_table_cell(fn_meta["return_type"])
+                    mod_esc = escape_markdown_table_cell(fn_meta["model_name"])
+                    lines.append(f"| {fn_link} | {sig_esc} | {ret_esc} | {mod_esc} |")
 
         return DocSection(
             section_id="tab-downstream",
@@ -405,9 +389,6 @@ class FunctionDocBuilder:
 
     # 6. Semantic Context for AI & RAG (always after Technical Specifications)
     def _section_rag(self) -> Optional[DocSection]:
-        if not self.config.include_function_rag_hints:
-            return None
-
         param_desc = ", ".join(f"`{p.get('name')}`" for p in self.parameters) or "No parameters"
         lines = [
             "## Semantic Context for AI & RAG",

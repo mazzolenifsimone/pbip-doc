@@ -6,13 +6,14 @@ extracts physical connectors and navigation items {[Schema=..., Item=...]},
 and tracks detailed column lineage (Cross Joins, Nested Joins, Rename Chains, Aggregations).
 """
 
-from typing import List, Dict, Set, Optional, Tuple, Any, Union
+from typing import List, Dict, Set, Optional, Tuple
 from .model_schema import (
     PowerQuerySource,
     PowerQueryLineageStep,
     PowerQueryMergeJoin,
     PowerQueryColumnTransformation,
     FunctionParameter,
+    PBI_ENDPOINT_MARKERS,
 )
 from .m_parser import (
     MNode,
@@ -34,7 +35,6 @@ from .m_parser import (
     MUnaryExpr,
     MTypeExpr,
     MUnresolvedExpr,
-    parse_m,
 )
 
 
@@ -76,7 +76,8 @@ def _ast_to_raw_snippet(node: MNode, max_len: int = 250) -> str:
         otherwise = f" otherwise {_ast_to_raw_snippet(node.otherwise_branch)}" if node.otherwise_branch else ""
         res = f"try {_ast_to_raw_snippet(node.try_branch)}{otherwise}"
     elif isinstance(node, MTypeExpr):
-        res = f"type {node.type_name}"
+        prefix = "type " if getattr(node, "has_type_keyword", True) else ""
+        res = f"{prefix}{node.type_name}".strip()
     elif isinstance(node, MMetadataExpr):
         res = f"{_ast_to_raw_snippet(node.expr)} meta {_ast_to_raw_snippet(node.metadata)}"
     elif isinstance(node, MUnresolvedExpr):
@@ -162,15 +163,30 @@ class MStepGraph:
         "googlebigquery.database": ("BIGQUERY", "generic"),
         "analysisservices.database": ("ANALYSIS_SERVICES", "server_db"),
         "analysisservices.databases": ("ANALYSIS_SERVICES", "server_only"),
+        "saphana.database": ("SAP_HANA", "server_only"),
+        "sapbusinesswarehouse.cubes": ("SAP_BW", "server_only"),
+        "amazonredshift.database": ("AMAZON_REDSHIFT", "server_db"),
+        "teradata.database": ("TERADATA", "server_only"),
+        "oledb.datasource": ("OLEDB", "url"),
         "excel.workbook": ("EXCEL_FILE", "file"),
         "csv.document": ("CSV_FILE", "file"),
+        "parquet.document": ("PARQUET_FILE", "file"),
+        "json.document": ("JSON_FILE", "file"),
+        "xml.tables": ("XML_FILE", "file"),
         "file.contents": ("LOCAL_FILE", "path"),
         "folder.files": ("FOLDER", "path"),
         "sharepoint.files": ("SHAREPOINT", "url"),
         "sharepoint.tables": ("SHAREPOINT", "url"),
+        "sharepoint.contents": ("SHAREPOINT", "url"),
         "azurestorage.blobcontents": ("AZURE_BLOB", "url"),
         "azurestorage.datalake": ("AZURE_DATALAKE", "url"),
         "fabric.lakehouse": ("FABRIC_LAKEHOUSE", "endpoint"),
+        "lakehouse.contents": ("FABRIC_LAKEHOUSE", "endpoint"),
+        "warehouse.contents": ("FABRIC_WAREHOUSE", "endpoint"),
+        "powerbi.dataflows": ("POWERBI_DATAFLOWS", "generic"),
+        "powerplatform.dataflows": ("POWERPLATFORM_DATAFLOWS", "generic"),
+        "databricks.catalogs": ("DATABRICKS", "server_db"),
+        "databricks.query": ("DATABRICKS", "server_db"),
         "odata.feed": ("ODATA", "url"),
         "web.contents": ("WEB_API", "url"),
         "web.browsercontents": ("WEB_BROWSER", "url"),
@@ -315,12 +331,22 @@ class MStepGraph:
 
     def _extract_custom_function_meta(self):
         """Extracts parameters and signature if the script defines an M custom function."""
-        fn_expr: Optional[MFunctionExpr] = None
+        def _unwrap_fn(node: Optional[MNode]) -> Optional[MFunctionExpr]:
+            while isinstance(node, MMetadataExpr):
+                node = node.expr
+            return node if isinstance(node, MFunctionExpr) else None
 
-        if isinstance(self.ast, MFunctionExpr):
-            fn_expr = self.ast
-        elif len(self.all_steps) == 1 and isinstance(self.all_steps[0].value, MFunctionExpr):
-            fn_expr = self.all_steps[0].value
+        fn_expr: Optional[MFunctionExpr] = _unwrap_fn(self.ast)
+        if fn_expr is None:
+            fn_expr = _unwrap_fn(self.in_expr)
+        if fn_expr is None and isinstance(self.in_expr, MIdentifier):
+            for step in self.all_steps:
+                if step.name == self.in_expr.name:
+                    fn_expr = _unwrap_fn(step.value)
+                    if fn_expr is not None:
+                        break
+        if fn_expr is None and len(self.all_steps) == 1:
+            fn_expr = _unwrap_fn(self.all_steps[0].value)
 
         if fn_expr:
             self.is_custom_function = True
@@ -358,9 +384,9 @@ class MStepGraph:
         for step in self.all_steps:
             self._inspect_node_for_navigation(step.value, sources)
 
-        # Check for inline table (#table) if no other sources
+        # Check for inline table (#table / Table.FromRows / Table.FromRecords) via AST
         if not sources:
-            if "#table" in self.raw_code or "Table.FromRows" in self.raw_code:
+            if any(self._has_inline_table_ast(step.value) for step in self.all_steps):
                 sources.append(
                     PowerQuerySource(
                         source_type="MANUAL_INLINE",
@@ -370,8 +396,56 @@ class MStepGraph:
 
         self.root_sources = sources
 
-    def _inspect_node_for_connectors(self, node: MNode, add_source_fn):
+    @classmethod
+    def _has_inline_table_ast(cls, node: Optional[MNode]) -> bool:
+        """Detects #table(...), Table.FromRows(...), or Table.FromRecords(...) via AST."""
+        if node is None:
+            return False
+        if isinstance(node, MInvocationExpr):
+            if (
+                isinstance(node.function, MLiteral)
+                and node.function.literal_type == "intrinsic"
+                and str(node.function.value).lower() == "#table"
+            ):
+                return True
+            if (
+                isinstance(node.function, MIdentifier)
+                and node.function.name.lower() in ("table.fromrows", "table.fromrecords")
+            ):
+                return True
+            if cls._has_inline_table_ast(node.function):
+                return True
+            return any(cls._has_inline_table_ast(a) for a in node.arguments)
+        if isinstance(node, MLetExpr):
+            return any(cls._has_inline_table_ast(s.value) for s in node.steps) or cls._has_inline_table_ast(node.in_expr)
+        if isinstance(node, MBinaryExpr):
+            return cls._has_inline_table_ast(node.left) or cls._has_inline_table_ast(node.right)
+        if isinstance(node, MUnaryExpr):
+            return cls._has_inline_table_ast(node.operand)
+        if isinstance(node, MItemAccessExpr):
+            return cls._has_inline_table_ast(node.target) or cls._has_inline_table_ast(node.item)
+        if isinstance(node, MFieldAccessExpr):
+            return cls._has_inline_table_ast(node.target)
+        if isinstance(node, MIfExpr):
+            return cls._has_inline_table_ast(node.condition) or cls._has_inline_table_ast(node.then_branch) or cls._has_inline_table_ast(node.else_branch)
+        if isinstance(node, MTryExpr):
+            return cls._has_inline_table_ast(node.try_branch) or cls._has_inline_table_ast(node.otherwise_branch)
+        if isinstance(node, MMetadataExpr):
+            return cls._has_inline_table_ast(node.expr)
+        if isinstance(node, MFunctionExpr):
+            return cls._has_inline_table_ast(node.body)
+        if isinstance(node, MEachExpr):
+            return cls._has_inline_table_ast(node.body)
+        if isinstance(node, MListExpr):
+            return any(cls._has_inline_table_ast(i) for i in node.items)
+        if isinstance(node, MRecordExpr):
+            return any(cls._has_inline_table_ast(v) for _, v in node.fields)
+        return False
+
+    def _inspect_node_for_connectors(self, node: Optional[MNode], add_source_fn):
         """Recursively searches AST node for connector function invocations."""
+        if node is None:
+            return
         if isinstance(node, MInvocationExpr):
             fn_name = ""
             if isinstance(node.function, MIdentifier):
@@ -384,7 +458,8 @@ class MStepGraph:
                 if mode == "server_db":
                     server = _ast_to_raw_snippet(args[0]).strip('"\'') if len(args) > 0 else ""
                     db = _ast_to_raw_snippet(args[1]).strip('"\'') if len(args) > 1 else ""
-                    if stype == "ANALYSIS_SERVICES" and any(p in server.lower() for p in ("powerbi://", "api.powerbi.com", "pbiazure://")):
+                    is_pbi_semantic = stype == "ANALYSIS_SERVICES" and any(p in server.lower() for p in PBI_ENDPOINT_MARKERS)
+                    if is_pbi_semantic:
                         stype = "POWERBI_SEMANTIC_MODEL"
                     add_source_fn(
                         PowerQuerySource(
@@ -393,11 +468,14 @@ class MStepGraph:
                             server=server,
                             database=db,
                             raw_snippet=_ast_to_raw_snippet(node),
+                            is_remote_model=is_pbi_semantic,
+                            target_model_name=(db or None) if is_pbi_semantic else None,
                         )
                     )
                 elif mode == "server_only":
                     server = _ast_to_raw_snippet(args[0]).strip('"\'') if len(args) > 0 else ""
-                    if stype == "ANALYSIS_SERVICES" and any(p in server.lower() for p in ("powerbi://", "api.powerbi.com", "pbiazure://")):
+                    is_pbi_semantic = stype == "ANALYSIS_SERVICES" and any(p in server.lower() for p in PBI_ENDPOINT_MARKERS)
+                    if is_pbi_semantic:
                         stype = "POWERBI_SEMANTIC_MODEL"
                     add_source_fn(
                         PowerQuerySource(
@@ -405,15 +483,22 @@ class MStepGraph:
                             connection_string=server,
                             server=server,
                             raw_snippet=_ast_to_raw_snippet(node),
+                            is_remote_model=is_pbi_semantic,
                         )
                     )
                 elif mode in ("path", "url", "endpoint"):
                     val = _ast_to_raw_snippet(args[0]).strip('"\'') if len(args) > 0 else ""
+                    if (
+                        (len(args) > 0 and isinstance(args[0], MLiteral) and args[0].value is None)
+                        or (len(args) > 0 and isinstance(args[0], MRecordExpr) and not args[0].fields)
+                        or val.lower() in ("null", "[]")
+                    ):
+                        val = ""
                     add_source_fn(
                         PowerQuerySource(
                             source_type=stype,
                             connection_string=val,
-                            endpoint_or_path=val,
+                            endpoint_or_path=val or None,
                             raw_snippet=_ast_to_raw_snippet(node),
                         )
                     )
@@ -453,7 +538,8 @@ class MStepGraph:
                         )
                     )
 
-            # Recurse arguments
+            # Recurse function and arguments
+            self._inspect_node_for_connectors(node.function, add_source_fn)
             for a in node.arguments:
                 self._inspect_node_for_connectors(a, add_source_fn)
 
@@ -465,27 +551,98 @@ class MStepGraph:
         elif isinstance(node, MLetExpr):
             for s in node.steps:
                 self._inspect_node_for_connectors(s.value, add_source_fn)
+            self._inspect_node_for_connectors(node.in_expr, add_source_fn)
+        elif isinstance(node, MBinaryExpr):
+            self._inspect_node_for_connectors(node.left, add_source_fn)
+            self._inspect_node_for_connectors(node.right, add_source_fn)
+        elif isinstance(node, MUnaryExpr):
+            self._inspect_node_for_connectors(node.operand, add_source_fn)
+        elif isinstance(node, MIfExpr):
+            self._inspect_node_for_connectors(node.condition, add_source_fn)
+            self._inspect_node_for_connectors(node.then_branch, add_source_fn)
+            self._inspect_node_for_connectors(node.else_branch, add_source_fn)
+        elif isinstance(node, MTryExpr):
+            self._inspect_node_for_connectors(node.try_branch, add_source_fn)
+            self._inspect_node_for_connectors(node.otherwise_branch, add_source_fn)
+        elif isinstance(node, MMetadataExpr):
+            self._inspect_node_for_connectors(node.expr, add_source_fn)
+        elif isinstance(node, MFunctionExpr):
+            self._inspect_node_for_connectors(node.body, add_source_fn)
+        elif isinstance(node, MEachExpr):
+            self._inspect_node_for_connectors(node.body, add_source_fn)
+        elif isinstance(node, MListExpr):
+            for item in node.items:
+                self._inspect_node_for_connectors(item, add_source_fn)
+        elif isinstance(node, MRecordExpr):
+            for _, val in node.fields:
+                self._inspect_node_for_connectors(val, add_source_fn)
 
-    def _inspect_node_for_navigation(self, node: MNode, sources: List[PowerQuerySource]):
-        """Detects {[Schema="dbo", Item="FactOrders"]} or {[Name="Orders"]} patterns."""
-        if isinstance(node, MFieldAccessExpr) and node.target and node.field_name == "Data":
-            # Target should be MItemAccessExpr
-            if isinstance(node.target, MItemAccessExpr):
-                item_node = node.target.item
-                if isinstance(item_node, MRecordExpr):
-                    record_dict = {k: _ast_to_raw_snippet(v).strip('"\'') for k, v in item_node.fields}
-                    schema_val = record_dict.get("Schema")
-                    item_val = record_dict.get("Item") or record_dict.get("Name")
-
-                    # If we have an existing server/db source, tag it
+    def _inspect_node_for_navigation(self, node: Optional[MNode], sources: List[PowerQuerySource]):
+        """Recursively detects {[Schema="dbo", Item="FactOrders"]} or {[Name="Orders"]} patterns."""
+        if node is None:
+            return
+        if isinstance(node, MItemAccessExpr):
+            if isinstance(node.item, MRecordExpr):
+                record_dict = {k: _ast_to_raw_snippet(v).strip('"\'') for k, v in node.item.fields}
+                schema_val = record_dict.get("Schema")
+                item_val = record_dict.get("Item") or record_dict.get("Name")
+                if item_val:
                     for s in sources:
-                        if not s.endpoint_or_path and item_val:
+                        if s.source_type == "SQL_NATIVE_QUERY":
+                            continue
+                        if s.source_type in ("ANALYSIS_SERVICES", "POWERBI_SEMANTIC_MODEL") and not s.database:
+                            s.database = item_val
+                            s.schema = schema_val
+                            s.item = item_val
+                            if s.is_remote_model and not s.target_model_name:
+                                s.target_model_name = item_val
+                            s.connection_string = f"{s.server} / {item_val}" if s.server else item_val
+                            break
+                        if not s.endpoint_or_path:
                             full_name = f"{schema_val}.{item_val}" if schema_val else item_val
                             s.endpoint_or_path = full_name
                             s.schema = schema_val
                             s.item = item_val
-                            s.connection_string = f"{s.connection_string} ➔ [{full_name}]"
+                            s.connection_string = f"{s.connection_string} ➔ [{full_name}]" if s.connection_string else f"[{full_name}]"
                             break
+            self._inspect_node_for_navigation(node.target, sources)
+            self._inspect_node_for_navigation(node.item, sources)
+            return
+
+        if isinstance(node, MFieldAccessExpr) and node.target:
+            self._inspect_node_for_navigation(node.target, sources)
+        elif isinstance(node, MInvocationExpr):
+            self._inspect_node_for_navigation(node.function, sources)
+            for a in node.arguments:
+                self._inspect_node_for_navigation(a, sources)
+        elif isinstance(node, MBinaryExpr):
+            self._inspect_node_for_navigation(node.left, sources)
+            self._inspect_node_for_navigation(node.right, sources)
+        elif isinstance(node, MUnaryExpr):
+            self._inspect_node_for_navigation(node.operand, sources)
+        elif isinstance(node, MLetExpr):
+            for s in node.steps:
+                self._inspect_node_for_navigation(s.value, sources)
+            self._inspect_node_for_navigation(node.in_expr, sources)
+        elif isinstance(node, MIfExpr):
+            self._inspect_node_for_navigation(node.condition, sources)
+            self._inspect_node_for_navigation(node.then_branch, sources)
+            self._inspect_node_for_navigation(node.else_branch, sources)
+        elif isinstance(node, MTryExpr):
+            self._inspect_node_for_navigation(node.try_branch, sources)
+            self._inspect_node_for_navigation(node.otherwise_branch, sources)
+        elif isinstance(node, MMetadataExpr):
+            self._inspect_node_for_navigation(node.expr, sources)
+        elif isinstance(node, MFunctionExpr):
+            self._inspect_node_for_navigation(node.body, sources)
+        elif isinstance(node, MEachExpr):
+            self._inspect_node_for_navigation(node.body, sources)
+        elif isinstance(node, MListExpr):
+            for item in node.items:
+                self._inspect_node_for_navigation(item, sources)
+        elif isinstance(node, MRecordExpr):
+            for _, val in node.fields:
+                self._inspect_node_for_navigation(val, sources)
 
     def _extract_transformations_and_merges(self):
         """
@@ -856,26 +1013,30 @@ class MStepGraph:
 
     def _categorize_operation(self, node: MNode) -> str:
         """Categorizes step operation based on invocation or AST node."""
-        if isinstance(node, MInvocationExpr) and isinstance(node.function, MIdentifier):
-            fn = node.function.name.lower()
-            if any(k in fn for k in ["sql.", "postgresql.", "mysql.", "oracle.", "snowflake.", "bigquery.", "analysisservices.", "file.", "excel.", "csv.", "web.", "odata.", "fabric.", "sharepoint."]):
-                return "Source Connection"
-            if "table.nestedjoin" in fn or "table.join" in fn:
-                return "Merge / Nested Join"
-            if "table.combine" in fn:
-                return "Append Queries"
-            if "table.selectrows" in fn:
-                return "Filter Rows"
-            if "table.selectcolumns" in fn or "table.removecolumns" in fn:
-                return "Column Projection"
-            if "table.transformcolumntypes" in fn:
-                return "Type Casting"
-            if "table.addcolumn" in fn:
-                return "Calculated Column"
-            if "table.group" in fn:
-                return "Group By / Aggregation"
-            if "table.expandtablecolumn" in fn:
-                return "Expand Related Table"
-            if "table.aggregatetablecolumn" in fn:
-                return "Aggregate Related Table"
+        if isinstance(node, MInvocationExpr):
+            fn_node = node.function
+            while isinstance(fn_node, MInvocationExpr):
+                fn_node = fn_node.function
+            if isinstance(fn_node, MIdentifier):
+                fn = fn_node.name.lower()
+                if fn in self.CONNECTOR_FUNCTIONS or any(k in fn for k in ["sql.", "postgresql.", "mysql.", "oracle.", "snowflake.", "bigquery.", "analysisservices.", "file.", "excel.", "csv.", "web.", "odata.", "fabric.", "sharepoint."]):
+                    return "Source Connection"
+                if "table.nestedjoin" in fn or "table.join" in fn:
+                    return "Merge / Nested Join"
+                if "table.combine" in fn:
+                    return "Append Queries"
+                if "table.selectrows" in fn:
+                    return "Filter Rows"
+                if "table.selectcolumns" in fn or "table.removecolumns" in fn:
+                    return "Column Projection"
+                if "table.transformcolumntypes" in fn:
+                    return "Type Casting"
+                if "table.addcolumn" in fn:
+                    return "Calculated Column"
+                if "table.group" in fn:
+                    return "Group By / Aggregation"
+                if "table.expandtablecolumn" in fn:
+                    return "Expand Related Table"
+                if "table.aggregatetablecolumn" in fn:
+                    return "Aggregate Related Table"
         return "Transformation"

@@ -1,17 +1,30 @@
 """
-Modular Markdown Document Generator for Power Query (M) Expressions and Shared ETL Queries.
-Supports Staging Queries, Parameters, Custom Functions, and Inline Tables (#table).
-Optimized for dual consumption: human readability + AI RAG semantic search.
-Vanilla Python implementation.
+Power Query Expression Markdown Document Builder.
+
+Owns: ExpressionDocBuilder (per-expression Markdown documentation for loaded tables, staging queries, parameters, functions, and inline tables).
+Inputs: Expression dict, canonical semantic model dict, DocGenConfig, optional RouteManifest.
+Outputs: Modular Markdown document with YAML frontmatter, Power Query M steps, and lineage links.
+Depends on: docgen.config, docgen.link_resolver, docgen.section_engine, docgen.layout_engine, docgen.utils, model_schema, m_formatter.
 """
 
 from typing import Dict, Any, List, Optional
-from .config import DocGenConfig
-from .utils import format_yaml_frontmatter, sanitize_filename, join_doc_path, clean_project_name, resolve_model_index_url
-from .section_engine import DocSection, assemble_markdown_document
-from .layout_engine import render_document_markdown
-from ..model_schema import resolve_expression_type_and_inline
-from ..m_formatter import format_m
+from ..config import DocGenConfig
+from ..link_resolver import LinkResolver
+from ..utils import (
+    WS_REL_ROOT_FROM_TABLE,
+    format_yaml_frontmatter,
+    sanitize_filename,
+    clean_project_name,
+    normalize_unused_step,
+    is_table_ref_published,
+    resolve_remote_table_url,
+    count_external_measures_for_model,
+    extract_normalized_expression_sources,
+)
+from ..section_engine import DocSection
+from ..layout_engine import render_document_markdown
+from ...model_schema import resolve_expression_type_and_inline
+from ...m_formatter import format_m
 
 
 class ExpressionDocBuilder:
@@ -25,6 +38,7 @@ class ExpressionDocBuilder:
         full_model: Dict[str, Any],
         config: Optional[DocGenConfig] = None,
         project_name: Optional[str] = None,
+        route_manifest: Optional[Any] = None,
     ):
         self.expr = expr_data
         self.model = full_model
@@ -33,6 +47,17 @@ class ExpressionDocBuilder:
             project_name or self.config.project_name or full_model.get("project_name") or full_model.get("model_name")
         )
         self.name = expr_data.get("query_name", "UnnamedExpression")
+        self.route_manifest = route_manifest
+        self.link_resolver = LinkResolver.for_entity_builder(
+            self.config,
+            self.route_manifest,
+            "expression",
+            self.name,
+            f"{self.config.clean_expressions_subdir}/{sanitize_filename(self.name)}.md",
+            is_html=False,
+            model_data=self.model,
+            project_name=self.project_name,
+        )
         self.is_staging = expr_data.get("is_staging", True)
         self.target_table = expr_data.get("target_table")
         self.full_m = expr_data.get("full_m_expression", "")
@@ -58,14 +83,10 @@ class ExpressionDocBuilder:
         self.inline_rows = resolved_meta["inline_table_rows"]
         self.inline_md = resolved_meta["inline_table_markdown"]
 
-    def _classify_expression_type(self) -> str:
-        """Returns the pre-resolved canonical expression type."""
-        return resolve_expression_type_and_inline(self.expr)["expression_type"]
-
     def build_markdown(self) -> str:
         """Assembles all enabled modular chapters into a complete Markdown document according to document layout."""
         fm_str: Optional[str] = None
-        if self.config.include_expression_yaml_frontmatter:
+        if self.config.include_yaml_frontmatter:
             fm_str = self._build_frontmatter()
 
         header_block = self._build_header_block()
@@ -85,6 +106,7 @@ class ExpressionDocBuilder:
             "details": self._section_technical_specs,
             "technical_specs": self._section_technical_specs,
             "rag": self._section_rag_hints,
+            "rag_context": self._section_rag_hints,
         }
         return render_document_markdown(
             doc_type="expression",
@@ -94,30 +116,6 @@ class ExpressionDocBuilder:
             config=self.config,
 
         )
-
-    def _legacy_build_markdown(self) -> str:
-        """Assembles all enabled modular chapters into a complete Markdown document."""
-        fm_str: Optional[str] = None
-        if self.config.include_expression_yaml_frontmatter:
-            fm_str = self._build_frontmatter()
-
-        header_block = self._build_header_block()
-
-        sections: List[Optional[DocSection]] = [
-            self._section_description(),
-            self._section_function_parameters(),
-            self._section_inline_table(),
-            self._section_m_code(),
-            self._section_steps(),
-            self._section_calculated_columns(),
-            self._section_unused_steps(),
-            self._section_upstream(),
-            self._section_downstream(),
-            self._section_technical_specs(),
-            self._section_rag_hints(),
-        ]
-
-        return assemble_markdown_document(fm_str, header_block, sections)
 
     def _build_frontmatter(self) -> str:
         """Constructs YAML frontmatter for RAG vector indexing."""
@@ -133,11 +131,11 @@ class ExpressionDocBuilder:
         else:
             tags.extend(["staging_query", "data_transformation"])
 
-        root_source_strings = [
-            str(s.get("connection_string", s.get("source_type", ""))).replace("\\", "/")
+        root_sources_count = sum(
+            1
             for s in self.root_sources
             if s.get("connection_string") or s.get("source_type")
-        ]
+        )
 
         frontmatter_data = {
             "title": f"Expression: {self.name}",
@@ -151,19 +149,19 @@ class ExpressionDocBuilder:
             "parameter_type": self.expr.get("parameter_type"),
             "parameter_required": self.expr.get("parameter_required", False),
             "steps_count": len(self.steps),
-            "direct_dependencies": self.direct_deps,
-            "upstream_queries": self.upstream_queries,
-            "downstream_queries": self.downstream_queries,
-            "downstream_tables": self.downstream_tables,
-            "root_sources": root_source_strings,
+            "direct_dependencies_count": len(self.direct_deps),
+            "upstream_queries_count": len(self.upstream_queries),
+            "downstream_queries_count": len(self.downstream_queries),
+            "downstream_tables_count": len(self.downstream_tables),
+            "root_sources_count": root_sources_count,
             "query_group": self.query_group,
             "tags": tags,
         }
         return format_yaml_frontmatter(frontmatter_data)
 
     def _build_header_block(self) -> str:
-        model_url = resolve_model_index_url(self.config, self.project_name, self.config.expressions_subdir)
-        model_link = f"[{self.project_name}]({model_url})" if self.config.include_markdown_links else f"`{self.project_name}`"
+        model_url = self.link_resolver.resolve_model_overview_url()
+        model_link = f"[{self.project_name}]({model_url})" if model_url else f"`{self.project_name}`"
         if self.expression_type == "PARAMETER":
             p_val = self.expr.get("parameter_value") or "—"
             p_type = self.expr.get("parameter_type") or "Any"
@@ -176,8 +174,8 @@ class ExpressionDocBuilder:
             ]
         elif self.expression_type == "LOADED_TABLE":
             target = self.target_table or self.name
-            clean_t = sanitize_filename(target)
-            tbl_link = f"[{target}](../tables/{clean_t}.md)" if self.config.include_markdown_links else f"`{target}`"
+            tbl_url = self.link_resolver.resolve_table_url(target, model_scoped=True)
+            tbl_link = f"[{target}]({tbl_url})" if tbl_url else f"`{target}`"
             lines = [
                 f"# Expression: `{self.name}`",
                 "",
@@ -193,9 +191,6 @@ class ExpressionDocBuilder:
         return "\n".join(lines)
 
     def _section_description(self) -> Optional[DocSection]:
-        if not self.config.include_expression_overview_section:
-            return None
-
         lines = ["## Description", ""]
         if self.description:
             lines.append(f"> {self.description}")
@@ -224,8 +219,8 @@ class ExpressionDocBuilder:
             )
         elif self.expression_type == "LOADED_TABLE":
             target = self.target_table or self.name
-            clean_t = sanitize_filename(target)
-            tbl_link = f"[{target}](../tables/{clean_t}.md)" if self.config.include_markdown_links else f"`{target}`"
+            t_url = self.link_resolver.resolve_table_url(target, model_scoped=True)
+            tbl_link = f"[{target}]({t_url})" if t_url else f"`{target}`"
             lines.append(
                 f"The expression **`{self.name}`** defines the primary Power Query data ingestion pipeline "
                 f"for the semantic model table {tbl_link}. "
@@ -273,8 +268,8 @@ class ExpressionDocBuilder:
         )
 
     def _section_unused_steps(self) -> Optional[DocSection]:
-        unused = self.expr.get("unused_steps", [])
-        if not (self.config.include_m_unused_steps and unused):
+        unused = self.expr.get("unused_steps") or []
+        if not unused:
             return None
         lines = [
             f"## Unused / Dead Steps ({len(unused)} steps)",
@@ -285,8 +280,7 @@ class ExpressionDocBuilder:
             "| :--- | :--- |",
         ]
         for st in unused:
-            s_name = st.step_name if hasattr(st, "step_name") else st.get("step_name", "")
-            op = st.operation if hasattr(st, "operation") else st.get("operation", "")
+            s_name, op, _ = normalize_unused_step(st)
             lines.append(f"| `{s_name}` | {op} |")
         return DocSection(
             section_id="tab-unused",
@@ -296,7 +290,7 @@ class ExpressionDocBuilder:
         )
 
     def _section_inline_table(self) -> Optional[DocSection]:
-        if not (self.config.include_expression_inline_table and self.is_inline_table and self.inline_md):
+        if not (self.is_inline_table and self.inline_md):
             return None
         lines = [
             "## Inline Table Definition (`#table`)",
@@ -317,7 +311,7 @@ class ExpressionDocBuilder:
         )
 
     def _section_m_code(self) -> Optional[DocSection]:
-        if not (self.config.include_expression_m_code and self.full_m):
+        if not self.full_m:
             return None
         formatted_m = format_m(self.full_m) if self.full_m else ""
         lines = [
@@ -335,7 +329,7 @@ class ExpressionDocBuilder:
         )
 
     def _section_steps(self) -> Optional[DocSection]:
-        if not (self.config.include_expression_steps_section and self.steps):
+        if not self.steps:
             return None
         lines = [
             f"## Transformation Steps ({len(self.steps)} steps)",
@@ -359,9 +353,9 @@ class ExpressionDocBuilder:
             refs_raw = st.get("referenced_queries", []) if isinstance(st, dict) else getattr(st, "referenced_queries", [])
             ref_links = []
             for r in refs_raw:
-                clean_r = sanitize_filename(r)
-                if self.config.include_markdown_links:
-                    ref_links.append(f"[{r}]({clean_r}.md)")
+                r_url = self.link_resolver.resolve_expression_url(r, model_scoped=True)
+                if r_url:
+                    ref_links.append(f"[{r}]({r_url})")
                 else:
                     ref_links.append(f"`{r}`")
             refs_display = ", ".join(ref_links) if ref_links else "—"
@@ -432,27 +426,105 @@ class ExpressionDocBuilder:
             content="\n".join(lines),
         )
 
+    def _format_table_ref_md(self, tbl: str) -> str:
+        """Formats a model table link safely (published local table -> remote workspace table -> plain code)."""
+        target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
+        tbl_pub = is_table_ref_published(
+            target_tbl,
+            tbl,
+            self.config,
+            route_manifest=self.route_manifest,
+            model_name=self.link_resolver.target_model_name,
+        )
+        if tbl_pub:
+            tbl_url = self.link_resolver.resolve_table_url(tbl, model_scoped=True)
+            return f"[{tbl}]({tbl_url})" if tbl_url else f"`{tbl}`"
+        ext_url = (
+            resolve_remote_table_url(
+                target_tbl,
+                tbl,
+                self.model,
+                self.config,
+                WS_REL_ROOT_FROM_TABLE,
+                ".md",
+                route_manifest=self.route_manifest,
+                from_doc_path=self.link_resolver.current_doc_path,
+            )
+            if target_tbl
+            else None
+        )
+        if ext_url:
+            return f"[{tbl}]({ext_url})"
+        return f"`{tbl}`"
+
     def _section_upstream(self) -> Optional[DocSection]:
-        if not self.config.include_expression_lineage_section:
-            return None
         lines = [
             "## Upstream Dependencies",
             "",
             "This section maps upstream physical data sources and referenced queries feeding this expression.",
         ]
 
-        if self.root_sources:
+        norm_sources, remote_sources = extract_normalized_expression_sources(
+            self.root_sources, self.model, self.config, route_manifest=self.route_manifest
+        )
+
+        if remote_sources:
+            for rs in remote_sources:
+                target_model = rs.get("target_model_name") or rs.get("database") or "Remote Semantic Model"
+                stype_raw = (rs.get("source_type") or "").upper()
+                source_kind = (
+                    "Power BI / Fabric Semantic Model"
+                    if stype_raw == "POWERBI_SEMANTIC_MODEL"
+                    else "Analysis Services Semantic Model"
+                )
+                model_url = (
+                    self.link_resolver.resolve_model_overview_url(target_model)
+                    if target_model != "Remote Semantic Model"
+                    else None
+                )
+                model_disp = (
+                    f"[**{target_model}**]({model_url})"
+                    if model_url
+                    else f"`{target_model}` *(External / Remote)*"
+                )
+                fed_links = [self._format_table_ref_md(t) for t in self.downstream_tables]
+                fed_display = ", ".join(fed_links) if fed_links else "—"
+                ext_m_cnt = count_external_measures_for_model(self.model, target_model, self.config)
+
+                lines.append("")
+                lines.append(f"> **Upstream Semantic Model**: {model_disp}")
+                lines.append(f"> - **Source Type**: `{source_kind}`")
+                lines.append(f"> - **Inherited Tables Fed ({len(self.downstream_tables)})**: {fed_display}")
+                if ext_m_cnt > 0:
+                    lines.append(f"> - **External Measures Linked**: `{ext_m_cnt}`")
+
+        if norm_sources:
             lines.append("")
             lines.append("### Physical Data Sources of Origin:")
             lines.append("")
             lines.append("| Source Type | Connection / Details | Server | Database | Schema | Table / Object |")
             lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
-            for s in self.root_sources:
-                stype = f"`{s.get('source_type', 'GENERIC')}`"
+            for s in norm_sources:
+                is_rem = bool(s.get("is_remote_model"))
+                stype = "`Semantic Model`" if is_rem else f"`{s.get('source_type', 'GENERIC')}`"
                 raw_conn = str(s.get("connection_string", "—")).replace("\\\\", "/")
                 conn = f"`{raw_conn}`" if s.get("connection_string") else "—"
                 server = f"`{s.get('server')}`" if s.get("server") and s.get("server") != "—" else "—"
-                db = f"`{s.get('database')}`" if s.get("database") and s.get("database") != "—" else "—"
+                if is_rem:
+                    target_model = s.get("target_model_name") or s.get("database") or ""
+                    m_url = (
+                        self.link_resolver.resolve_model_overview_url(target_model)
+                        if target_model and target_model != "—"
+                        else None
+                    )
+                    if m_url:
+                        db = f"[**{target_model}**]({m_url})"
+                    elif target_model and target_model != "—":
+                        db = f"`{target_model}` *(External / Remote)*"
+                    else:
+                        db = "—"
+                else:
+                    db = f"`{s.get('database')}`" if s.get("database") and s.get("database") != "—" else "—"
                 sch = f"`{s.get('schema')}`" if s.get("schema") and s.get("schema") != "—" else "—"
                 itm = f"`{s.get('item') or s.get('endpoint_or_path')}`" if (s.get("item") or s.get("endpoint_or_path")) and (s.get("item") or s.get("endpoint_or_path")) != "—" else "—"
                 lines.append(f"| {stype} | {conn} | {server} | {db} | {sch} | {itm} |")
@@ -461,28 +533,22 @@ class ExpressionDocBuilder:
             lines.append("")
             lines.append("### Directly Referenced Queries:")
             for dep in self.direct_deps:
-                clean_dep = sanitize_filename(dep)
-                if self.config.base_doc_url:
-                    expr_sub = self.config.expressions_subdir.strip("/\\")
-                    q_url = join_doc_path(self.config.base_doc_url, expr_sub, f"{clean_dep}.md") if expr_sub else join_doc_path(self.config.base_doc_url, f"{clean_dep}.md")
-                else:
-                    q_url = f"{clean_dep}.md"
-                link = f"[{dep}]({q_url})" if self.config.include_markdown_links else f"`{dep}`"
+                q_url = self.link_resolver.resolve_expression_url(dep, model_scoped=True)
+                link = f"[{dep}]({q_url})" if q_url else f"`{dep}`"
                 lines.append(f"- {link}")
-        elif not self.root_sources:
+        elif not norm_sources:
             lines.append("")
             lines.append("- *No upstream Power Query dependencies detected.*")
 
+        upstream_cnt = len(self.direct_deps) + len(remote_sources)
         return DocSection(
             section_id="tab-upstream",
             title="Upstream Dependencies",
-            nav_label=f"Upstream ({len(self.direct_deps)})",
+            nav_label=f"Upstream ({upstream_cnt})",
             content="\n".join(lines),
         )
 
     def _section_downstream(self) -> Optional[DocSection]:
-        if not self.config.include_expression_lineage_section:
-            return None
         lines = [
             "## Downstream Dependencies",
             "",
@@ -490,38 +556,44 @@ class ExpressionDocBuilder:
         if self.downstream_queries:
             lines.append("### Downstream Queries Consuming this Expression:")
             for dq in self.downstream_queries:
-                clean_dq = sanitize_filename(dq)
-                if self.config.base_doc_url:
-                    expr_sub = self.config.expressions_subdir.strip("/\\")
-                    q_url = join_doc_path(self.config.base_doc_url, expr_sub, f"{clean_dq}.md") if expr_sub else join_doc_path(self.config.base_doc_url, f"{clean_dq}.md")
-                else:
-                    q_url = f"{clean_dq}.md"
-                link = f"[{dq}]({q_url})" if self.config.include_markdown_links else f"`{dq}`"
+                q_url = self.link_resolver.resolve_expression_url(dq, model_scoped=True)
+                link = f"[{dq}]({q_url})" if q_url else f"`{dq}`"
                 lines.append(f"- {link}")
             lines.append("")
 
         if self.downstream_tables:
             lines.append("### Final Model Tables Loaded from this Pipeline:")
-            tables_sub = self.config.tables_subdir.strip("/\\")
             for tbl in self.downstream_tables:
-                clean_tbl = sanitize_filename(tbl)
                 target_tbl = next((t for t in self.model.get("tables", []) if t.get("name") == tbl), None)
-                tbl_pub = self.config.is_table_published(target_tbl) if target_tbl else True
-                if tbl_pub and self.config.include_markdown_links:
-                    if self.config.base_doc_url:
-                        tbl_url = join_doc_path(self.config.base_doc_url, tables_sub, f"{clean_tbl}.md") if tables_sub else join_doc_path(self.config.base_doc_url, f"{clean_tbl}.md")
-                    else:
-                        rel_prefix = f"../{tables_sub}/" if tables_sub else "../"
-                        tbl_url = f"{rel_prefix}{clean_tbl}.md"
-                    link = f"[{tbl}]({tbl_url})"
-                elif not tbl_pub:
-                    ext_url = self.config.resolve_external_table_url(target_tbl) if target_tbl else None
-                    if ext_url and self.config.include_markdown_links:
+                tbl_pub = is_table_ref_published(
+                    target_tbl,
+                    tbl,
+                    self.config,
+                    route_manifest=self.route_manifest,
+                    model_name=self.link_resolver.target_model_name,
+                )
+                if tbl_pub:
+                    tbl_url = self.link_resolver.resolve_table_url(tbl, model_scoped=True)
+                    link = f"[{tbl}]({tbl_url})" if tbl_url else f"`{tbl}`"
+                else:
+                    ext_url = (
+                        resolve_remote_table_url(
+                            target_tbl,
+                            tbl,
+                            self.model,
+                            self.config,
+                            WS_REL_ROOT_FROM_TABLE,
+                            ".md",
+                            route_manifest=self.route_manifest,
+                            from_doc_path=self.link_resolver.current_doc_path,
+                        )
+                        if target_tbl
+                        else None
+                    )
+                    if ext_url:
                         link = f"[{tbl}]({ext_url}) *(Inherited Entity)*"
                     else:
                         link = f"`{tbl}` *(Inherited Entity)*" if (target_tbl and target_tbl.get("is_inherited")) else f"`{tbl}`"
-                else:
-                    link = f"`{tbl}`"
                 lines.append(f"- {link}")
         else:
             lines.append("> ℹ️ **Unloaded / Utility Query**: This expression is not loaded directly into a model table. It serves as an intermediate staging query or configuration parameter.")
@@ -580,8 +652,6 @@ class ExpressionDocBuilder:
         )
 
     def _section_rag_hints(self) -> Optional[DocSection]:
-        if not self.config.include_expression_rag_hints:
-            return None
         lines = [
             "## Semantic Context for AI & RAG",
             "",
@@ -622,291 +692,3 @@ class ExpressionDocBuilder:
         if self.downstream_tables:
             return f"Staging transformation pipeline feeding model table(s) {', '.join(f'`{t}`' for t in self.downstream_tables)}."
         return "Intermediate data transformation pipeline in Power Query."
-
-
-class DataflowDocBuilder:
-    """
-    Builds the Dataflow & Power Query Overview document (expressions/README.md).
-    Provides central inventory of ingested tables, staging queries, parameters, and functions.
-    Follows unified Section-Driven modular architecture.
-    """
-
-    def __init__(
-        self,
-        model_data: Dict[str, Any],
-        config: Optional[DocGenConfig] = None,
-        project_name: Optional[str] = None,
-    ):
-        self.model = model_data
-        self.config = config or DocGenConfig()
-        self.project_name = clean_project_name(
-            project_name or self.config.project_name or model_data.get("project_name") or model_data.get("model_name") or "PBIP"
-        )
-        self.tables = [t for t in self.model.get("tables", []) if not self.config.is_table_excluded(t.get("name"))]
-        self.exprs = self.model.get("expressions") or self.model.get("shared_queries") or []
-
-        self.dataflow_tables = [
-            t for t in self.tables
-            if (
-                t.get("source_type", "PowerQuery") == "PowerQuery"
-                or bool(t.get("power_query_lineage") and t.get("power_query_lineage", {}).get("full_m_expression"))
-            )
-            and t.get("source_type") not in ("CalculatedTable", "CalculationGroup")
-            and (t.get("role") or "").upper() not in ("CALCULATION_GROUP", "CALC_GROUP")
-        ]
-
-        self.params = [
-            e for e in self.exprs
-            if resolve_expression_type_and_inline(e)["expression_type"] == "PARAMETER"
-        ]
-        self.functions = [
-            e for e in self.exprs
-            if resolve_expression_type_and_inline(e)["expression_type"] == "CUSTOM_FUNCTION"
-        ]
-        self.staging = [
-            e for e in self.exprs
-            if e not in self.params and e not in self.functions
-        ]
-
-    def build_markdown(self) -> str:
-        """Assembles dataflow overview markdown using declarative layout."""
-        fm_str = self._build_frontmatter()
-        header_block = self._build_header_block()
-
-        registry = {
-            "description": self._section_overview,
-            "data_source_summary": self._section_data_source_summary,
-            "sources": self._section_data_source_summary,
-            "loaded_tables": self._section_loaded_tables,
-            "staging_queries": self._section_staging_queries,
-            "parameters_and_functions": self._section_parameters_and_functions,
-            "parameters": self._section_parameters_and_functions,
-            "topology": self._section_lineage,
-            "lineage": self._section_lineage,
-        }
-        return render_document_markdown(
-            doc_type="dataflow_overview",
-            frontmatter_str=fm_str,
-            header_block=header_block,
-            registry=registry,
-            config=self.config,
-        )
-
-    def _section_data_source_summary(self) -> Optional[DocSection]:
-        sources_map = {}
-        for t in self.tables:
-            for s in t.get("root_data_sources", []):
-                s_dict = s if isinstance(s, dict) else s.__dict__
-                key = (s_dict.get("source_type"), s_dict.get("server"), s_dict.get("database"), s_dict.get("schema"), s_dict.get("item") or s_dict.get("endpoint_or_path"))
-                t_name = t.get("name")
-                if key not in sources_map:
-                    sources_map[key] = {
-                        "source": s_dict,
-                        "targets": [t_name] if t_name else []
-                    }
-                else:
-                    if t_name and t_name not in sources_map[key]["targets"]:
-                        sources_map[key]["targets"].append(t_name)
-
-        for e in self.exprs:
-            for s in e.get("root_sources", []):
-                s_dict = s if isinstance(s, dict) else s.__dict__
-                key = (s_dict.get("source_type"), s_dict.get("server"), s_dict.get("database"), s_dict.get("schema"), s_dict.get("item") or s_dict.get("endpoint_or_path"))
-                q_name = e.get("query_name", e.get("name"))
-                if key not in sources_map:
-                    sources_map[key] = {
-                        "source": s_dict,
-                        "targets": [q_name] if q_name else []
-                    }
-                else:
-                    if q_name and q_name not in sources_map[key]["targets"]:
-                        sources_map[key]["targets"].append(q_name)
-
-        if not sources_map:
-            return None
-
-        lines = [
-            "## Data Source Summary",
-            "",
-            "Consolidated physical data sources feeding the Power Query ETL pipelines:",
-            "",
-            "| Source Type | Connection / Details | Server | Database | Schema | Table / Object | Feeding Pipelines |",
-            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-        ]
-        for key, info in sorted(sources_map.items(), key=lambda x: (str(x[0][0]), str(x[0][1]), str(x[0][2]))):
-            s = info["source"]
-            stype = f"`{s.get('source_type', 'GENERIC')}`"
-            conn = f"`{s.get('connection_string', '—')}`" if s.get("connection_string") and s.get("connection_string") != "—" else "—"
-            srv = f"`{s.get('server', '—')}`" if s.get("server") and s.get("server") != "—" else "—"
-            db = f"`{s.get('database', '—')}`" if s.get("database") and s.get("database") != "—" else "—"
-            sch = f"`{s.get('schema', '—')}`" if s.get("schema") and s.get("schema") != "—" else "—"
-            itm = f"`{s.get('item', '—')}`" if s.get("item") and s.get("item") != "—" else "—"
-            targets = ", ".join(f"`{tgt}`" for tgt in info["targets"] if tgt) or "—"
-            lines.append(f"| {stype} | {conn} | {srv} | {db} | {sch} | {itm} | {targets} |")
-
-        return DocSection(
-            section_id="tab-sources",
-            title="Data Source Summary",
-            nav_label="Data Sources",
-            content="\n".join(lines),
-        )
-
-    def _build_frontmatter(self) -> str:
-        data = {
-            "title": f"Dataflow Overview - {self.project_name}",
-            "pbip_project": self.project_name,
-            "doc_type": "dataflow_overview",
-            "loaded_tables_count": len(self.dataflow_tables),
-            "staging_queries_count": len(self.staging),
-            "parameters_count": len(self.params),
-            "functions_count": len(self.functions),
-            "tags": ["dataflow", "power_query", "overview", sanitize_filename(self.project_name)],
-        }
-        return format_yaml_frontmatter(data)
-
-    def _build_header_block(self) -> str:
-        model_url = resolve_model_index_url(self.config, self.project_name, self.config.expressions_subdir)
-        model_link = f"[{self.project_name}]({model_url})" if self.config.include_markdown_links else f"`{self.project_name}`"
-        lines = [
-            f"# Dataflow & Power Query Overview: `{self.project_name}`",
-            "",
-            f"**Semantic Model**: {model_link} | **Ingested Tables**: `{len(self.dataflow_tables)}` | **Staging Queries**: `{len(self.staging)}` | **Parameters**: `{len(self.params)}` | **Functions**: `{len(self.functions)}`",
-        ]
-        return "\n".join(lines)
-
-    def _section_overview(self) -> Optional[DocSection]:
-        lines = [
-            "## Architecture Overview",
-            "",
-            f"This chapter documents the end-to-end Power Query Dataflow pipelines for **`{self.project_name}`**. "
-            "It captures physical source connectivity, intermediate data preparation and cleansing, query parameters, "
-            "reusable functions, and table ingestion definitions.",
-        ]
-        return DocSection(
-            section_id="tab-overview",
-            title="Architecture Overview",
-            nav_label="Overview",
-            content="\n".join(lines),
-        )
-
-    def _section_loaded_tables(self) -> Optional[DocSection]:
-        if not self.dataflow_tables:
-            return None
-        lines = [
-            f"## Loaded ({len(self.dataflow_tables)})",
-            "",
-            "Power Query pipelines feeding tables directly into the in-memory semantic model:",
-            "",
-            "| Ingested Table | Star Schema Role | Steps | Direct Upstream Queries | Physical Data Sources | Destination Table |",
-            "| :--- | :--- | :---: | :--- | :--- | :--- |",
-        ]
-        for t in sorted(self.dataflow_tables, key=lambda x: x.get("name", "")):
-            t_name = t.get("name", "Table")
-            clean_t = sanitize_filename(t_name)
-            role = t.get("role", "DIM")
-            lineage = t.get("power_query_lineage") or {}
-            steps_cnt = len(lineage.get("steps", []))
-            deps = lineage.get("direct_dependencies", [])
-            dep_links = []
-            for d in deps:
-                clean_d = sanitize_filename(d)
-                dep_links.append(f"[`{d}`]({clean_d}.md)" if self.config.include_markdown_links else f"`{d}`")
-            deps_str = ", ".join(dep_links) or "— *(Direct Source)*"
-
-            sources = t.get("root_data_sources", [])
-            src_types = list({s.get("source_type", "Source") for s in sources if s.get("source_type")})
-            src_str = ", ".join(f"`{st}`" for st in src_types) or "—"
-
-            ingested_link = f"[**{t_name}**]({clean_t}.md)" if self.config.include_markdown_links else f"**{t_name}**"
-            dest_link = f"[{t_name}](../tables/{clean_t}.md)" if self.config.include_markdown_links else f"`{t_name}`"
-
-            lines.append(f"| {ingested_link} | `{role}` | {steps_cnt} | {deps_str} | {src_str} | {dest_link} |")
-
-        return DocSection(
-            section_id="tab-loaded",
-            title=f"Loaded ({len(self.dataflow_tables)})",
-            nav_label=f"Loaded ({len(self.dataflow_tables)})",
-            content="\n".join(lines),
-        )
-
-    def _section_staging_queries(self) -> Optional[DocSection]:
-        if not self.staging:
-            return None
-        lines = [
-            f"## Staging & Intermediate Queries ({len(self.staging)})",
-            "",
-            "Intermediate transformations, base staging queries, and static inline reference tables:",
-            "",
-            "| Query Name | Category | Steps | Direct Dependencies | Downstream Dependents |",
-            "| :--- | :--- | :---: | :--- | :--- |",
-        ]
-        for s in sorted(self.staging, key=lambda x: x.get("query_name", "")):
-            q_name = s.get("query_name", "Query")
-            clean_q = sanitize_filename(q_name)
-            is_inline = resolve_expression_type_and_inline(s)["is_inline_table"]
-            kind = "Inline Table" if is_inline else "Staging Query"
-            steps_cnt = len(s.get("steps", []))
-            deps = s.get("direct_dependencies", [])
-            dep_links = [f"[`{d}`]({sanitize_filename(d)}.md)" if self.config.include_markdown_links else f"`{d}`" for d in deps]
-            deps_str = ", ".join(dep_links) or "—"
-
-            downs = s.get("downstream_tables", []) + s.get("downstream_queries", [])
-            down_links = [f"[`{d}`]({sanitize_filename(d)}.md)" if self.config.include_markdown_links else f"`{d}`" for d in downs]
-            downs_str = ", ".join(down_links) or "—"
-
-            q_link = f"[**{q_name}**]({clean_q}.md)" if self.config.include_markdown_links else f"**{q_name}**"
-            lines.append(f"| {q_link} | `{kind}` | {steps_cnt} | {deps_str} | {downs_str} |")
-
-        return DocSection(
-            section_id="tab-staging",
-            title=f"Staging Queries ({len(self.staging)})",
-            nav_label=f"Staging Queries ({len(self.staging)})",
-            content="\n".join(lines),
-        )
-
-    def _section_parameters_and_functions(self) -> Optional[DocSection]:
-        items = self.params + self.functions
-        if not items:
-            return None
-        lines = [
-            f"## Parameters & Custom Functions ({len(items)})",
-            "",
-            "Configurable environment parameters and reusable M functions:",
-            "",
-            "| Item Name | Category | Current Value / Signature | Required | Consuming Items |",
-            "| :--- | :--- | :--- | :---: | :--- |",
-        ]
-        for it in sorted(items, key=lambda x: x.get("query_name", "")):
-            name = it.get("query_name", "Item")
-            clean_n = sanitize_filename(name)
-            is_param = it in self.params
-            cat = "Parameter" if is_param else "Custom Function"
-            val = it.get("parameter_value", "—") if is_param else (it.get("m_function_return_type") or "λ function")
-            req = ("Yes" if it.get("parameter_required") else "No") if is_param else "—"
-
-            downs = it.get("downstream_tables", []) + it.get("downstream_queries", [])
-            down_str = f"{len(downs)} items" if downs else "—"
-
-            it_link = f"[**{name}**]({clean_n}.md)" if self.config.include_markdown_links else f"**{name}**"
-            lines.append(f"| {it_link} | `{cat}` | `{val}` | {req} | {down_str} |")
-
-        return DocSection(
-            section_id="tab-params",
-            title=f"Parameters & Functions ({len(items)})",
-            nav_label=f"Parameters & Functions ({len(items)})",
-            content="\n".join(lines),
-        )
-
-    def _section_lineage(self) -> Optional[DocSection]:
-        lines = [
-            "## Dataflow Pipeline Topology",
-            "",
-            "The dataflow execution topology organizes data movement from raw physical data sources "
-            "through staging transformations into the final semantic model tables.",
-        ]
-        return DocSection(
-            section_id="tab-topology",
-            title="Dataflow Pipeline Topology",
-            nav_label="Topology",
-            content="\n".join(lines),
-        )

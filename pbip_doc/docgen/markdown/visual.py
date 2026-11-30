@@ -1,27 +1,30 @@
 """
-Page & Visual Documentation Generator.
-Produces modular, AI-RAG-ready Markdown documentation for each report page,
-detailing visual spatial coordinates, evaluated metrics, slicing dimensions,
-and complete canvas filter context (locked active filters, unlocked interactive filters, and slicers).
-100% Vanilla Python standard library.
+Report Page & Visual Markdown Document Builder.
+
+Owns: PageVisualDocBuilder, VisualDocLabels (per-page Markdown visual inventory, filter context, and SVG mini-maps).
+Inputs: PageDefinition, PBIPReportModel, DocGenConfig, known model symbols, optional RouteManifest.
+Outputs: Modular Markdown page document with YAML frontmatter and scaled SVG canvas mini-map assets.
+Depends on: docgen.config, docgen.link_resolver, docgen.section_engine, docgen.layout_engine, docgen.utils, report_schema.
 """
 
-from typing import Dict, Any, List, Optional, Tuple, Set, Callable
-from pathlib import Path
+from typing import Dict, Any, List, Optional, Tuple, Callable
 
-from .config import DocGenConfig
-from .section_engine import DocSection, assemble_markdown_document
-from .layout_engine import render_document_markdown
-from .utils import format_yaml_frontmatter, sanitize_filename, clean_project_name
-from ..report_schema import (
+from ..config import DocGenConfig
+from ..link_resolver import LinkResolver
+from ..section_engine import DocSection
+from ..layout_engine import render_document_markdown
+from ..utils import (
+    format_yaml_frontmatter,
+    sanitize_filename,
+    clean_project_name,
+    resolve_manifest_rel_doc_path,
+    resolve_report_page_slug,
+)
+from ...report_schema import (
+    EvaluatedMetric,
     PageDefinition,
     VisualDefinition,
     PBIPReportModel,
-    EvaluatedMetric,
-    SlicingCoordinate,
-    ActiveFilter,
-    PagePanelFilter,
-    PageSlicer,
 )
 
 
@@ -115,10 +118,46 @@ class PageVisualDocBuilder:
         model_measures: Optional[List[Dict[str, Any]]] = None,
         table_url_resolver: Optional[Callable[[str], Optional[str]]] = None,
         measure_url_resolver: Optional[Callable[[str, str], Optional[str]]] = None,
+        route_manifest: Optional[Any] = None,
     ):
         self.page = page
         self.report = report_model
         self.config = config or DocGenConfig()
+        self.route_manifest = route_manifest
+        self.project_name = clean_project_name(
+            project_name or self.config.project_name or (report_model.report_name if report_model else "PBIP")
+        )
+        page_display_name = getattr(page, "display_name", "Page")
+        eff_rep_name = getattr(report_model, "report_name", None) or self.project_name
+        self.page_slug = resolve_report_page_slug(
+            route_manifest,
+            page_display_name,
+            project_name,
+            getattr(report_model, "report_name", None),
+            self.project_name,
+        )
+        if route_manifest is not None and (table_url_resolver is None or measure_url_resolver is None):
+            rel_doc_path = (
+                resolve_manifest_rel_doc_path(
+                    route_manifest,
+                    "report_page",
+                    page_display_name,
+                    report_name=eff_rep_name,
+                    is_html=False,
+                )
+                or f"{self.config.clean_visuals_subdir}/{self.page_slug}.md"
+            )
+            lr = LinkResolver.for_builder(
+                self.config,
+                route_manifest,
+                rel_doc_path=rel_doc_path,
+                is_html=False,
+                target_report_name=eff_rep_name,
+            )
+            if table_url_resolver is None:
+                table_url_resolver = lr.resolve_table_url
+            if measure_url_resolver is None:
+                measure_url_resolver = lambda t, m: lr.resolve_measure_url(t, m)
         self.table_url_resolver = table_url_resolver
         self.measure_url_resolver = measure_url_resolver
         self.model_tables = model_tables or []
@@ -145,11 +184,8 @@ class PageVisualDocBuilder:
             project_name or self.config.project_name or rep_name
         )
 
-        # Target dataset name from config or parsed definition.pbir
-        self.target_dataset_name = (
-            self.config.report_dataset_name
-            or getattr(self.report, "target_dataset_name", None)
-        )
+        # Target dataset name from parsed definition.pbir
+        self.target_dataset_name = getattr(self.report, "target_dataset_name", None)
 
     def build_markdown(self) -> str:
         """Assembles the modular markdown document for this report page according to declarative layout."""
@@ -158,7 +194,7 @@ class PageVisualDocBuilder:
 
         frontmatter_str = (
             self._build_frontmatter(dynamic_visuals, static_count)
-            if self.config.include_visual_yaml_frontmatter
+            if self.config.include_yaml_frontmatter
             else None
         )
         header_block = self._build_header_block(dynamic_visuals, static_count)
@@ -179,33 +215,12 @@ class PageVisualDocBuilder:
             config=self.config,
         )
 
-    def _legacy_build_markdown(self) -> str:
-        """Assembles the modular markdown document for this report page."""
-        dynamic_visuals = [v for v in self.page.visuals if v.is_dynamic]
-        static_count = len(self.page.visuals) - len(dynamic_visuals)
-
-        frontmatter_str = (
-            self._build_frontmatter(dynamic_visuals, static_count)
-            if self.config.include_visual_yaml_frontmatter
-            else None
-        )
-        header_block = self._build_header_block(dynamic_visuals, static_count)
-
-        sections: List[Optional[DocSection]] = [
-            self._section_description(dynamic_visuals),
-            self._section_filter_context(),
-            self._section_visuals_catalog(dynamic_visuals),
-            self._section_static_summary(static_count),
-        ]
-
-        return assemble_markdown_document(frontmatter_str, header_block, sections)
-
     def _build_frontmatter(self, dynamic_visuals: List[VisualDefinition], static_count: int) -> str:
-        all_metrics = []
-        for v in dynamic_visuals:
-            for m in v.get_effective_evaluated_metrics():
-                all_metrics.append(m.model_key)
-        distinct_metrics = sorted(set(all_metrics))
+        distinct_metrics = {
+            m.model_key
+            for v in dynamic_visuals
+            for m in v.get_effective_evaluated_metrics()
+        }
 
         data = {
             "title": f"Report Page: {self.page.display_name}",
@@ -219,7 +234,7 @@ class PageVisualDocBuilder:
             "dimensions": f"{self.page.width}x{self.page.height}",
             "dynamic_visuals_count": len(dynamic_visuals),
             "omitted_static_elements_count": static_count,
-            "evaluated_measures": distinct_metrics[:20],
+            "evaluated_measures_count": len(distinct_metrics),
             "tags": [
                 "report_page",
                 "visuals",
@@ -403,17 +418,12 @@ class PageVisualDocBuilder:
                 indicative_pos = "Center"
 
             details_list = self._build_visual_details(v, indicative_pos)
+            svg_url = self.config.resolve_visual_svg_url(self.page.display_name, v.visual_id, page_slug=self.page_slug)
             lines.extend([
                 f"### {idx}. {title}{cond_badge}",
                 "",
-            ])
-            if self.config.include_visual_svg_maps:
-                svg_url = self.config.resolve_visual_svg_url(self.page.display_name, v.visual_id)
-                lines.extend([
-                    f"![{title} - Canvas Location]({svg_url})",
-                    "",
-                ])
-            lines.extend([
+                f"![{title} - Canvas Location]({svg_url})",
+                "",
                 details_list,
                 "",
             ])
@@ -431,7 +441,6 @@ class PageVisualDocBuilder:
         slicer_badge = f" {lbl.BADGE_SLICER_CONTROL}" if visual.is_slicer else ""
 
         sub_bullet = "  -"
-        item_bullet = "    -"
         prefix = "- "
 
         sections: List[str] = []
@@ -541,12 +550,9 @@ class PageVisualDocBuilder:
         Returns a dictionary mapping relative asset path (e.g. 'assets/<Page>/<Visual_Id>.svg')
         to the SVG XML string.
         """
-        if not self.config.include_visual_svg_maps:
-            return {}
-
         assets: Dict[str, str] = {}
-        clean_page = sanitize_filename(self.page.display_name)
-        assets_sub = self.config.visual_assets_subdir.strip("/\\")
+        clean_page = self.page_slug or sanitize_filename(self.page.display_name)
+        assets_sub = self.config.clean_assets_subdir
 
         dynamic_visuals = [v for v in self.page.visuals if v.is_dynamic]
         for v in dynamic_visuals:
@@ -570,8 +576,6 @@ class PageVisualDocBuilder:
     def _format_metric_link(self, metric: EvaluatedMetric) -> str:
         """Formats evaluated metric as clickable link to measure document or external model."""
         clean_m_name = f"[{metric.field}]" if not metric.field.startswith("[") else metric.field
-        if not self.config.include_markdown_links:
-            return f"`{clean_m_name}`"
 
         measure_data = self.measure_map.get((metric.table, metric.field)) or self.measure_map.get(("", metric.field))
 
@@ -653,8 +657,6 @@ class PageVisualDocBuilder:
         """Formats table reference as clickable link to table document or external model."""
         if not table_name or table_name == "Unknown":
             return "`Unknown`"
-        if not self.config.include_markdown_links:
-            return f"`{table_name}`"
 
         if self.table_url_resolver:
             t_url = self.table_url_resolver(table_name)

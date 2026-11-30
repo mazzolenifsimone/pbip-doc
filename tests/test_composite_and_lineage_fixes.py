@@ -18,14 +18,13 @@ import unittest
 from pathlib import Path
 
 from pbip_doc.docgen.config import DocGenConfig
-from pbip_doc.docgen.html_builders import (
-    HtmlIndexBuilder,
-    HtmlMeasureBuilder,
-    HtmlExpressionBuilder,
-    HtmlTableBuilder,
-)
-from pbip_doc.docgen.index_doc import IndexDocBuilder
-from pbip_doc.docgen.table_doc import TableDocBuilder
+from pbip_doc.docgen.html.index import HtmlIndexBuilder
+from pbip_doc.docgen.html.measure import HtmlMeasureBuilder
+from pbip_doc.docgen.html.expression import HtmlExpressionBuilder
+from pbip_doc.docgen.html.table import HtmlTableBuilder
+from pbip_doc.docgen.markdown.index import IndexDocBuilder
+from pbip_doc.docgen.markdown.table import TableDocBuilder
+from pbip_doc.docgen.markdown.measure import MeasureDocBuilder
 from pbip_doc.docgen.relationship_diagram import RelationshipSvgGenerator
 from pbip_doc.docgen.workspace_engine import WorkspaceDocGenerator
 from pbip_doc.codebase_scanner import CodebaseScanner
@@ -353,8 +352,8 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
     def test_udf_function_dependency_in_measure(self):
         """Issue 1: Verifies measure referencing UDF function renders upstream dependency without AttributeError."""
         config = DocGenConfig()
-        self.assertTrue(hasattr(config, "include_function_docs"))
-        self.assertTrue(config.include_function_docs)
+        self.assertFalse(hasattr(config, "include_function_docs"))
+        self.assertTrue(config.include_models)
 
         # Mock measure referencing UDF FX_VariancePct
         measure_data = {
@@ -703,7 +702,7 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
     def test_workspace_engine_sidebar_excludes_inherited_tables(self):
         """Task 2: Verifies workspace engine excludes inherited tables when include_inherited_entities is False."""
         from pbip_doc.codebase_scanner import DiscoveredModel, WorkspaceScanResult
-        from pbip_doc.docgen.workspace_engine import WorkspaceHtmlLayoutBuilder
+        from pbip_doc.docgen.html.layout import WorkspaceHtmlLayoutBuilder
 
         config = DocGenConfig(include_inherited_entities=False)
         scan = WorkspaceScanResult(root_path=Path("/fake"))
@@ -860,16 +859,23 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
         self.assertIn('>PK / FK<', svg)
 
     def test_upstream_semantic_model_resolution_html_and_markdown(self):
-        """Issue 5: Verifies upstream model links to ../../models/{slug} when documented in workspace, else External Remote Model."""
+        """Issue 5: Verifies upstream model links to ../../models/{slug} when documented in workspace via RouteManifest, else External Remote Model."""
+        from pbip_doc.docgen import RouteManifest, RouteTarget
+
+        manifest = RouteManifest()
+        manifest.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/index",
+                md_canonical_path="models/Corporate_DW/README",
+                entity_type="model",
+                model_or_report="Corporate_DW",
+                entity_name="Corporate_DW",
+            )
+        )
         config = DocGenConfig()
-        config.workspace_models = {
-            "Corporate_DW": "Corporate_DW",
-            "corporate_dw": "Corporate_DW",
-        }
         model_data = {
             "model_name": "Composite_Hybrid_Sales",
             "project_name": "Composite_Hybrid_Sales",
-            "workspace_models": config.workspace_models,
             "data_sources_summary": [
                 {
                     "source_type": "AnalysisServices",
@@ -895,11 +901,11 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
         }
 
         # 1. HTML Verification
-        html_builder = HtmlIndexBuilder(model_data, config)
+        html_builder = HtmlIndexBuilder(model_data, config, route_manifest=manifest)
         ds_section = html_builder._section_physical_data_sources(model_data["data_sources_summary"])
         self.assertIsNotNone(ds_section)
-        # Corporate_DW must be clickable link
-        self.assertIn('href="../../models/Corporate_DW/index.html"', ds_section.content)
+        # Corporate_DW must be clickable link (canonical POSIX relative path from models/Composite_Hybrid_Sales/)
+        self.assertIn('href="../Corporate_DW/index.html"', ds_section.content)
         # Undocumented_External_Model must have External Remote Model badge
         self.assertIn('External Remote Model', ds_section.content)
 
@@ -908,10 +914,10 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
         self.assertNotIn("Upstream Semantic Model:", desc_section.content)
 
         # 2. Markdown Verification
-        from pbip_doc.docgen.index_doc import IndexDocBuilder
-        md_builder = IndexDocBuilder(model_data, config)
+        from pbip_doc.docgen.markdown.index import IndexDocBuilder
+        md_builder = IndexDocBuilder(model_data, config, route_manifest=manifest)
         md_ds_section = md_builder._section_sources()
-        self.assertIn('[**Corporate_DW**](../../models/Corporate_DW/README.md)', md_ds_section.content)
+        self.assertIn('[**Corporate_DW**](../Corporate_DW/README.md)', md_ds_section.content)
         self.assertIn('*(External Remote Model)*', md_ds_section.content)
 
         md_desc = md_builder._section_description()
@@ -1014,9 +1020,9 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
         self.assertEqual(dm.get_published_measures(cfg_incl), {"RemoteMeas": "Dim_Remote", "LocalMeas": "Fact_Local"})
 
     def test_workspace_markdown_includes_semantic_models_lineage_matrix(self):
-        """DEV-030: Verifies _build_workspace_index_markdown includes '## Semantic Models Dependency & Upstream Lineage'."""
+        """DEV-030: Verifies WorkspaceIndexDocBuilder includes '## Semantic Models Dependency & Upstream Lineage'."""
         from pbip_doc.codebase_scanner import DiscoveredModel, WorkspaceScanResult
-        from pbip_doc.docgen.workspace_engine import WorkspaceDocGenerator
+        from pbip_doc.docgen.markdown.report import WorkspaceIndexDocBuilder
 
         config = DocGenConfig(include_inherited_entities=False)
         scan = WorkspaceScanResult(root_path=Path("/fake/Workspace"))
@@ -1045,8 +1051,7 @@ class TestCompositeAndLineageFixes(unittest.TestCase):
         scan.models[m1.artifact_id] = m1
         scan.models[m2.artifact_id] = m2
 
-        ws_gen = WorkspaceDocGenerator(config)
-        md = ws_gen._build_workspace_index_markdown(scan)
+        md = WorkspaceIndexDocBuilder(scan, config).build_markdown()
         self.assertIn("## Semantic Models Dependency & Upstream Lineage", md)
         self.assertIn("| Semantic Model | Upstream Source Models | Published Tables | Business Measures | Downstream Reports |", md)
         self.assertIn("[Corporate_DW](models/Corporate_DW/README.md) *(Local Model)*", md)
@@ -1556,6 +1561,353 @@ table Local_Targets
         self.assertIn("LocalFact", svg)
         self.assertIn("OtherDim", svg)
         self.assertNotIn("LocalDim", svg)
+
+    def test_cross_model_upstream_measure_dependency_html_and_markdown(self):
+        """
+        DEV-061: Verifies cross-model upstream measure dependency resolution in both
+        HtmlMeasureBuilder._section_upstream_dependency and MeasureDocBuilder._section_upstream.
+        """
+        remote_base_measure = {
+            "name": "Total Sales",
+            "table": "Fact_Sales",
+            "dax_expression": 'EXTERNALMEASURE("Total Sales", CURRENCY, "DirectQuery to AS - Corporate_DW")',
+            "is_inherited": True,
+            "is_external_measure": True,
+            "inherited_model_name": "Corporate_DW",
+            "calculation_depth": 0,
+        }
+        remote_indirect_measure = {
+            "name": "Gross Revenue",
+            "table": "Fact_Sales",
+            "dax_expression": 'EXTERNALMEASURE("Gross Revenue", CURRENCY, "DirectQuery to AS - Corporate_DW")',
+            "is_inherited": True,
+            "is_external_measure": True,
+            "inherited_model_name": "Corporate_DW",
+            "calculation_depth": 0,
+        }
+        local_budget_measure = {
+            "name": "Total Budget",
+            "table": "_PlanningMeasures",
+            "dax_expression": "SUM(Fact_Budget_2026[BudgetAmount])",
+            "is_inherited": False,
+            "is_external_measure": False,
+            "calculation_depth": 0,
+        }
+        composite_kpi = {
+            "name": "Sales vs Budget",
+            "table": "_PlanningMeasures",
+            "dax_expression": "[Total Sales] - [Total Budget]",
+            "calculation_depth": 1,
+            "direct_measure_dependencies": ["Total Sales", "Total Budget"],
+            "all_upstream_measures": ["Total Sales", "Total Budget", "Gross Revenue"],
+            "downstream_measures": [],
+            "referenced_columns": [],
+            "referenced_functions": [],
+        }
+        full_model = {
+            "model_name": "Composite_Hybrid_Sales",
+            "project_name": "Composite_Hybrid_Sales",
+            "tables": [
+                {
+                    "name": "Fact_Sales",
+                    "role": "FACT",
+                    "is_inherited": True,
+                    "inherited_model_name": "Corporate_DW",
+                    "source_type": "InheritedEntity",
+                },
+                {
+                    "name": "_PlanningMeasures",
+                    "role": "PARAMETER_UTILITY",
+                    "is_inherited": False,
+                },
+            ],
+            "measures": [
+                remote_base_measure,
+                remote_indirect_measure,
+                local_budget_measure,
+                composite_kpi,
+            ],
+        }
+
+        # Case 1: No external_docs_base_url configured (must NOT emit broken local href)
+        cfg_no_ext = DocGenConfig()
+        html_builder_no_ext = HtmlMeasureBuilder(composite_kpi, full_model, cfg_no_ext)
+        sec_no_ext = html_builder_no_ext._section_upstream_dependency("../..")
+        self.assertIsNotNone(sec_no_ext)
+        html_no_ext = sec_no_ext.content
+
+        self.assertIn("<th>Measure</th>", html_no_ext)
+        self.assertIn("<th>Host Table</th>", html_no_ext)
+        self.assertIn("<th>Data Model</th>", html_no_ext)
+
+        # Remote direct measure: no broken local link, shows Remote Measure + Corporate_DW badge
+        self.assertNotIn('href="../../measures/Fact_Sales/Total_Sales.html"', html_no_ext)
+        self.assertNotIn('href="../../tables/Fact_Sales.html"', html_no_ext)
+        self.assertIn("<code>[Total Sales]</code>", html_no_ext)
+        self.assertIn('<span class="badge badge-dim">Remote Measure</span>', html_no_ext)
+        self.assertIn('<span class="badge badge-dim">Corporate_DW</span>', html_no_ext)
+
+        # Local direct measure: canonical POSIX relative link + current model name
+        self.assertIn('href="Total_Budget.html"', html_no_ext)
+        self.assertIn("<td>Composite_Hybrid_Sales</td>", html_no_ext)
+
+        # Remote indirect dependency: no broken local link
+        self.assertNotIn('href="../../measures/Fact_Sales/Gross_Revenue.html"', html_no_ext)
+        self.assertIn("<code>[Gross Revenue]</code>", html_no_ext)
+
+        # Markdown without external_docs_base_url
+        md_builder_no_ext = MeasureDocBuilder(composite_kpi, full_model, cfg_no_ext)
+        md_sec_no_ext = md_builder_no_ext._section_upstream()
+        self.assertIsNotNone(md_sec_no_ext)
+        self.assertIn("`[Total Sales]` *(External Measure - Model: `Corporate_DW`)*", md_sec_no_ext.content)
+        self.assertIn("`[Gross Revenue]` *(External Measure - Model: `Corporate_DW`)*", md_sec_no_ext.content)
+        self.assertIn("[Total Budget](Total_Budget.md)", md_sec_no_ext.content)
+
+        # Case 2: With external_docs_base_url configured (ARC-028: links point to external model root URL)
+        cfg_with_ext = DocGenConfig(external_docs_base_url="https://docs.company.internal/models")
+        html_builder_ext = HtmlMeasureBuilder(composite_kpi, full_model, cfg_with_ext)
+        sec_ext = html_builder_ext._section_upstream_dependency("../..")
+        html_ext = sec_ext.content
+        expected_root_url = "https://docs.company.internal/models/Corporate_DW"
+        self.assertIn(f'<a href="{expected_root_url}">[Total Sales]</a> <span class="badge badge-dim">Remote Measure</span>', html_ext)
+        self.assertIn(f'<a href="{expected_root_url}"><code>[Gross Revenue]</code></a>', html_ext)
+
+        md_builder_ext = MeasureDocBuilder(composite_kpi, full_model, cfg_with_ext)
+        md_sec_ext = md_builder_ext._section_upstream()
+        self.assertIn(f"[Total Sales]({expected_root_url}) *(External Measure - Model: `Corporate_DW`)*", md_sec_ext.content)
+        self.assertIn(f"[Gross Revenue]({expected_root_url}) *(External Measure - Model: `Corporate_DW`)*", md_sec_ext.content)
+
+        # Case 3: Empty upstream measures uses colspan="3"
+        leaf_html = HtmlMeasureBuilder(local_budget_measure, full_model, cfg_no_ext)._section_upstream_dependency("../..").content
+        self.assertIn('<td colspan="3">', leaf_html)
+
+        # Case 4: DEV-066 Workspace Mode cross-model linking via RouteManifest (HTML .html / .aspx + Markdown .md + host table)
+        from pbip_doc.docgen import RouteManifest, RouteTarget
+
+        manifest_ws = RouteManifest()
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/index",
+                md_canonical_path="models/Corporate_DW/README",
+                entity_type="model",
+                model_or_report="Corporate_DW",
+                entity_name="Corporate_DW",
+            )
+        )
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/tables/Fact_Sales",
+                entity_type="table",
+                model_or_report="Corporate_DW",
+                entity_name="Fact_Sales",
+            )
+        )
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/measures/Fact_Sales/Total_Sales",
+                entity_type="measure",
+                model_or_report="Corporate_DW",
+                entity_name="Total Sales",
+                sub_entity="Fact_Sales",
+            )
+        )
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/measures/Fact_Sales/Gross_Revenue",
+                entity_type="measure",
+                model_or_report="Corporate_DW",
+                entity_name="Gross Revenue",
+                sub_entity="Fact_Sales",
+            )
+        )
+        cfg_ws = DocGenConfig()
+        ws_html = HtmlMeasureBuilder(
+            composite_kpi, full_model, cfg_ws, route_manifest=manifest_ws
+        )._section_upstream_dependency("../..").content
+        self.assertIn(
+            '<a href="../../../Corporate_DW/measures/Fact_Sales/Total_Sales.html">[Total Sales]</a> <span class="badge badge-dim">Remote Measure</span>',
+            ws_html,
+        )
+        self.assertIn(
+            '<a href="../../../Corporate_DW/tables/Fact_Sales.html">Fact_Sales</a> <span class="badge badge-dim">Remote Entity</span>',
+            ws_html,
+        )
+        self.assertIn(
+            '<a href="../../../Corporate_DW/index.html"><strong>Corporate_DW</strong></a>',
+            ws_html,
+        )
+        self.assertIn(
+            '<a href="../../../Corporate_DW/measures/Fact_Sales/Gross_Revenue.html"><code>[Gross Revenue]</code></a>',
+            ws_html,
+        )
+
+        # Custom html_extension (e.g. SharePoint .aspx)
+        cfg_ws_aspx = DocGenConfig(html_extension="aspx")
+        ws_aspx = HtmlMeasureBuilder(
+            composite_kpi, full_model, cfg_ws_aspx, route_manifest=manifest_ws
+        )._section_upstream_dependency("../..").content
+        self.assertIn('href="../../../Corporate_DW/measures/Fact_Sales/Total_Sales.aspx"', ws_aspx)
+        self.assertIn('href="../../../Corporate_DW/tables/Fact_Sales.aspx"', ws_aspx)
+        self.assertIn('href="../../../Corporate_DW/index.aspx"', ws_aspx)
+
+        # Markdown Workspace Mode
+        ws_md = MeasureDocBuilder(
+            composite_kpi, full_model, cfg_ws, route_manifest=manifest_ws
+        )._section_upstream().content
+        self.assertIn(
+            "[Total Sales](../../../Corporate_DW/measures/Fact_Sales/Total_Sales.md) *(External Measure - Model: [**Corporate_DW**](../../../Corporate_DW/README.md))*",
+            ws_md,
+        )
+        self.assertIn(
+            "[Gross Revenue](../../../Corporate_DW/measures/Fact_Sales/Gross_Revenue.md) *(External Measure - Model: [**Corporate_DW**](../../../Corporate_DW/README.md))*",
+            ws_md,
+        )
+
+    def test_workspace_cross_model_measure_referenced_columns_and_description(self):
+        """DEV-077/DEV-079: Verifies deterministic Workspace Mode cross-model links in _section_referenced_columns and _section_description."""
+        remote_tbl = {
+            "name": "Fact_Sales",
+            "role": "FACT",
+            "is_inherited": True,
+            "source_type": "InheritedEntity",
+            "inherited_model_name": "Corporate_DW",
+            "inherited_entity_name": "Fact_Sales",
+        }
+        remote_ext_measure = {
+            "name": "Total Sales",
+            "table": "Fact_Sales",
+            "dax_expression": 'EXTERNALMEASURE("Total Sales", CURRENCY, "DirectQuery to AS - Corporate_DW")',
+            "is_inherited": True,
+            "is_external_measure": True,
+            "inherited_model_name": "Corporate_DW",
+            "calculation_depth": 0,
+            "referenced_columns": [{"table": "Fact_Sales", "column": "SalesAmount"}],
+        }
+        local_kpi_with_remote_col = {
+            "name": "Avg Ticket Remote",
+            "table": "_PlanningMeasures",
+            "dax_expression": "DIVIDE(SUM(Fact_Sales[SalesAmount]), COUNTROWS(Fact_Sales))",
+            "calculation_depth": 0,
+            "direct_measure_dependencies": [],
+            "all_upstream_measures": [],
+            "downstream_measures": [],
+            "referenced_columns": [{"table": "Fact_Sales", "column": "SalesAmount"}],
+            "referenced_tables": ["Fact_Sales"],
+        }
+        local_kpi_table_only = {
+            "name": "Remote Row Count",
+            "table": "_PlanningMeasures",
+            "dax_expression": "COUNTROWS(Fact_Sales)",
+            "calculation_depth": 0,
+            "direct_measure_dependencies": [],
+            "all_upstream_measures": [],
+            "downstream_measures": [],
+            "referenced_columns": [],
+            "referenced_tables": ["Fact_Sales"],
+        }
+        from pbip_doc.docgen import RouteManifest, RouteTarget
+
+        manifest_ws = RouteManifest()
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/index",
+                md_canonical_path="models/Corporate_DW/README",
+                entity_type="model",
+                model_or_report="Corporate_DW",
+                entity_name="Corporate_DW",
+            )
+        )
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/tables/Fact_Sales",
+                entity_type="table",
+                model_or_report="Corporate_DW",
+                entity_name="Fact_Sales",
+            )
+        )
+        manifest_ws.register(
+            RouteTarget(
+                canonical_path="models/Corporate_DW/measures/Fact_Sales/Total_Sales",
+                entity_type="measure",
+                model_or_report="Corporate_DW",
+                entity_name="Total Sales",
+                sub_entity="Fact_Sales",
+            )
+        )
+        full_model = {
+            "model_name": "Composite_Hybrid_Sales",
+            "project_name": "Composite_Hybrid_Sales",
+            "tables": [
+                remote_tbl,
+                {"name": "_PlanningMeasures", "role": "PARAMETER_UTILITY", "is_inherited": False},
+            ],
+            "measures": [remote_ext_measure, local_kpi_with_remote_col, local_kpi_table_only],
+        }
+
+        cfg_ws = DocGenConfig()
+        cfg_ws_aspx = DocGenConfig(html_extension="aspx")
+
+        # 1. HtmlMeasureBuilder._section_referenced_columns (HTML + .aspx)
+        html_cols = HtmlMeasureBuilder(
+            local_kpi_with_remote_col, full_model, cfg_ws, route_manifest=manifest_ws
+        )._section_referenced_columns("../..").content
+        self.assertIn(
+            '<a href="../../../Corporate_DW/tables/Fact_Sales.html">Fact_Sales</a> <span class="badge badge-dim">Remote Entity</span>',
+            html_cols,
+        )
+        aspx_cols = HtmlMeasureBuilder(
+            local_kpi_with_remote_col, full_model, cfg_ws_aspx, route_manifest=manifest_ws
+        )._section_referenced_columns("../..").content
+        self.assertIn(
+            '<a href="../../../Corporate_DW/tables/Fact_Sales.aspx">Fact_Sales</a> <span class="badge badge-dim">Remote Entity</span>',
+            aspx_cols,
+        )
+
+        # 2. MeasureDocBuilder._section_referenced_columns (referenced_columns + referenced_tables fallback)
+        md_cols = MeasureDocBuilder(
+            local_kpi_with_remote_col, full_model, cfg_ws, route_manifest=manifest_ws
+        )._section_referenced_columns().content
+        self.assertIn(
+            "[Fact_Sales](../../../Corporate_DW/tables/Fact_Sales.md) *(Inherited Entity)*",
+            md_cols,
+        )
+        md_tbls = MeasureDocBuilder(
+            local_kpi_table_only, full_model, cfg_ws, route_manifest=manifest_ws
+        )._section_referenced_columns().content
+        self.assertIn(
+            "[Fact_Sales](../../../Corporate_DW/tables/Fact_Sales.md) *(Inherited Entity)*",
+            md_tbls,
+        )
+
+        # 3. MeasureDocBuilder._section_description & _resolve_host_table_link (Workspace Mode external measure)
+        ext_md_builder = MeasureDocBuilder(
+            remote_ext_measure, full_model, cfg_ws, route_manifest=manifest_ws
+        )
+        ext_desc_md = ext_md_builder._section_description().content
+        self.assertIn(
+            "[Total Sales](../../../Corporate_DW/measures/Fact_Sales/Total_Sales.md)",
+            ext_desc_md,
+        )
+        self.assertIn(
+            "[Fact_Sales](../../../Corporate_DW/tables/Fact_Sales.md) *(Inherited Entity)*",
+            ext_md_builder._resolve_host_table_link(),
+        )
+
+        # 4. HtmlMeasureBuilder._section_description (HTML + .aspx parity)
+        ext_desc_html = HtmlMeasureBuilder(
+            remote_ext_measure, full_model, cfg_ws, route_manifest=manifest_ws
+        )._section_description().content
+        self.assertIn(
+            'href="../../../Corporate_DW/measures/Fact_Sales/Total_Sales.html"',
+            ext_desc_html,
+        )
+        ext_desc_aspx = HtmlMeasureBuilder(
+            remote_ext_measure, full_model, cfg_ws_aspx, route_manifest=manifest_ws
+        )._section_description().content
+        self.assertIn(
+            'href="../../../Corporate_DW/measures/Fact_Sales/Total_Sales.aspx"',
+            ext_desc_aspx,
+        )
 
 
 if __name__ == "__main__":

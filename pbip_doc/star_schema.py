@@ -13,7 +13,6 @@ Resolves full transitive lookup chains from Facts through Dimensions to Outrigge
 Vanilla Python implementation.
 """
 
-import re
 from typing import Dict, List, Set, Tuple, Optional, Any, Callable
 from .model_schema import (
     TableDefinition,
@@ -33,10 +32,9 @@ class StarSchemaResolver:
     Uses a topological graph DAG approach with specialized bridge table resolution.
     """
 
+    _BIDIRECTIONAL_FILTER_MODES = ("Both", "both", "bothDirections")
     FACT_PREFIXES = ("fact", "fact_", "f_", "tbl_fact", "orders", "sales", "transactions", "movements", "ledger", "events", "gl")
     DIM_PREFIXES = ("dim", "dim_", "d_", "tbl_dim", "customer", "product", "store", "employee", "vendor", "account", "client")
-    LOOKUP_PREFIXES = ("lookup", "lkp", "outrigger", "geo", "geography", "category", "subcategory", "country", "postal", "currency")
-    DATE_NAMES = ("date", "calendar", "dimdate", "calendario", "dim_date", "dates", "tempo", "d_date", "d_calendar")
 
     def __init__(
         self,
@@ -90,12 +88,10 @@ class StarSchemaResolver:
 
     def _is_key_column(self, col: ColumnDefinition, table_name: Optional[str] = None) -> bool:
         """
-        Evaluates whether a column is a key column using a hybrid 3-tier hierarchy:
+        Evaluates whether a column is a key column using pure topological & declarative screening:
         1. Topological Criterion (Ground Truth): participates in an in-perimeter relationship
            (active or inactive, e.g. role-playing dimensions) involving this table.
         2. Declarative Criterion: explicit TMDL/TMSL metadata flag (col.is_key == True).
-        3. Semantic/Heuristic Fallback: naming patterns (ends with id/key or matches code/uuid/sk),
-           essential for degenerate dimensions / transaction IDs lacking relational edges.
         """
         # Tier 1: Topological relationship check
         if table_name:
@@ -107,12 +103,6 @@ class StarSchemaResolver:
         if col.is_key:
             return True
 
-        # Tier 3: Semantic fallback
-        name_l = col.name.lower()
-        if name_l.endswith(("key", "id", "_id", "_key", "code", "cd")):
-            return True
-        if name_l in ("key", "id", "guid", "uuid", "sk", "bk", "pk", "fk"):
-            return True
         return False
 
     def _is_metric_column(self, col: ColumnDefinition, table_name: Optional[str] = None) -> bool:
@@ -125,23 +115,6 @@ class StarSchemaResolver:
         if name_l in ("year", "month", "day", "quarter", "week", "datekey", "sort", "order", "index", "flag", "status", "version"):
             return False
         return True
-
-    def _is_minimal_payload_bridge(self, table: TableDefinition) -> bool:
-        """
-        Bridge tables typically consist almost purely of keys/IDs (e.g. sk + id or dim1_id + dim2_id)
-        with no business measures (sales/amounts) and no rich textual descriptions.
-        """
-        col_count = len(table.columns)
-        if col_count == 0:
-            return False
-        metric_cols = [c for c in table.columns if self._is_metric_column(c, table.name)]
-        if len(metric_cols) > 0:
-            return False
-        key_cols = [c for c in table.columns if self._is_key_column(c, table.name)]
-        # Allow up to 4 columns, e.g. (sk, id, valid_from, valid_to) or (dim1_id, dim2_id)
-        if col_count <= 4 and len(key_cols) >= max(1, col_count - 2):
-            return True
-        return False
 
     def _is_marked_date_table(self, table: TableDefinition) -> bool:
         """
@@ -174,8 +147,9 @@ class StarSchemaResolver:
         Classifies model tables using a topological graph DAG hierarchy:
         0. Special tables: Calculation groups & Disconnected Parameter/Utility tables
         1. Date dimensions
-        2. Bridge tables (both M2M junction and SCD / Key-Mapping bridge tables)
+        2. Bridge tables (native M:M and classic M2M junction tables)
         3. Fact tables (Terminal Many-side sinks of the model)
+        3.5. Secondary Key / Dim-to-Dim / SCD Bridge tables (One-side bridges with bidir non-fact filter)
         4. Dimension tables (Direct parents filtering Fact tables, regardless of lookup outriggers)
         5. Lookup / Outrigger tables (Snowflake hierarchies filtering dimensions)
         6. Fact-to-Fact Header/Detail refinement
@@ -186,13 +160,8 @@ class StarSchemaResolver:
         incoming_one_rels: Dict[str, List[RelationshipDefinition]] = {name: [] for name in self.tables_map}
         many_to_many_rels: Dict[str, List[RelationshipDefinition]] = {name: [] for name in self.tables_map}
         one_to_one_rels: Dict[str, List[RelationshipDefinition]] = {name: [] for name in self.tables_map}
-        bidirectional_rels: Dict[str, List[RelationshipDefinition]] = {name: [] for name in self.tables_map}
 
         for rel in self.relationships:
-            if rel.cross_filtering_behavior in ("Both", "both"):
-                bidirectional_rels[rel.from_table].append(rel)
-                bidirectional_rels[rel.to_table].append(rel)
-
             if rel.cardinality in ("1:1", "OneToOne"):
                 one_to_one_rels[rel.from_table].append(rel)
                 one_to_one_rels[rel.to_table].append(rel)
@@ -229,8 +198,6 @@ class StarSchemaResolver:
                     criteria = ["Marked as Date Table in PBIP metadata (Time Intelligence enabled) - Disconnected"]
                     if table.data_category:
                         criteria.append(f"dataCategory: {table.data_category}")
-                    if table.source_type == "CalculatedTable" and table.expression and re.search(r'\b(?:calendar|calendarauto)\s*\(', table.expression, re.IGNORECASE):
-                        criteria.append("DAX Date table generator: CALENDAR / CALENDARAUTO")
                     self._assign_role(table, TableRole.DATE_DIMENSION, 0.95, criteria)
                 else:
                     if table.source_type == "CalculatedTable":
@@ -252,18 +219,16 @@ class StarSchemaResolver:
                 criteria = ["Marked as Date Table in PBIP metadata (Time Intelligence enabled)"]
                 if table.data_category:
                     criteria.append(f"dataCategory: {table.data_category}")
-                if table.source_type == "CalculatedTable" and table.expression and re.search(r'\b(?:calendar|calendarauto)\s*\(', table.expression, re.IGNORECASE):
-                    criteria.append("DAX Date table generator: CALENDAR / CALENDARAUTO")
                 self._assign_role(
                     table, TableRole.DATE_DIMENSION, 0.95,
                     criteria
                 )
 
-        # Step 2: Bridge Tables
-        # Pattern C: Native Many-to-Many relationships
+        # Step 2: Bridge Tables (Native M:M & Classic M2M Junction)
         for name, table in self.tables_map.items():
             if table.role != TableRole.UNKNOWN:
                 continue
+            # Pattern C: Native Many-to-Many relationships
             if len(many_to_many_rels[name]) > 0:
                 self._assign_role(
                     table, TableRole.BRIDGE, 0.90,
@@ -273,32 +238,23 @@ class StarSchemaResolver:
 
             many_count = len(outgoing_many_rels[name])
             one_count = len(incoming_one_rels[name])
-            is_minimal = self._is_minimal_payload_bridge(table)
-            has_bidi = len(bidirectional_rels[name]) > 0
-
-            # Pattern B: SCD / Key-Mapping Bridge Table
-            # e.g. DimA[sk] (Many) -> BridgeAB[sk] (One) with Bidirectional, and BridgeAB[id] (One) -> FactB[id] (Many)
-            # Table is on the One-side of 2+ relationships, minimal key-only payload, WITH BIDIRECTIONAL CROSS-FILTERING
-            if one_count >= 2 and is_minimal and has_bidi:
-                children_names = list(child_tables[name])
-                self._assign_role(
-                    table, TableRole.BRIDGE, 0.95,
-                    [f"SCD / Key-Mapping Bridge Table: connects multiple entities via dual One-side key mappings ({', '.join(children_names)}) with minimal key-only payload and bidirectional filter"]
-                )
-                continue
+            bidi_parents = {
+                rel.to_table
+                for rel in outgoing_many_rels[name]
+                if rel.cross_filtering_behavior in self._BIDIRECTIONAL_FILTER_MODES
+            }
 
             # Pattern A: Classic M2M Junction Bridge
-            # e.g. DimA (1) <- Bridge (N) -> DimB (1) with Bidirectional filter
-            # Table is on the Many-side of 2+ relationships, minimal key-only payload, 0 incoming One-side, WITH BIDIRECTIONAL CROSS-FILTERING
-            if many_count >= 2 and one_count == 0 and is_minimal and has_bidi:
-                parents_names = list(parent_tables[name])
+            # e.g. DimA (1) <- Bridge (N) -> DimB (1) with Bidirectional filter toward >= 2 distinct parents
+            if many_count >= 2 and one_count == 0 and len(bidi_parents) >= 2:
+                parents_names = sorted(parent_tables[name])
                 self._assign_role(
                     table, TableRole.BRIDGE, 0.90,
                     [f"M2M Junction Bridge Table: junction table resolving relationship between parent tables ({', '.join(parents_names)}) with bidirectional filter"]
                 )
                 continue
 
-        # Step 3: Fact Tables Detection
+        # Step 3: Pure Star Schema Terminal Classifications (Fact Tables Detection)
         # In a dimensional star schema, Fact tables are the endpoint sinks:
         # they have foreign keys pointing to dimensions (many_count >= 1) and NO non-bridge tables point to them as a parent.
         for name, table in self.tables_map.items():
@@ -322,7 +278,7 @@ class StarSchemaResolver:
                 # If relationships are 'Single' (filters sink into this table), it's a Fact table!
                 if parents and all(p in bridge_names for p in parents):
                     has_bidi_to_bridge = any(
-                        rel.cross_filtering_behavior in ("Both", "both")
+                        rel.cross_filtering_behavior in self._BIDIRECTIONAL_FILTER_MODES
                         for rel in outgoing_many_rels[name]
                         if rel.to_table in bridge_names
                     )
@@ -334,11 +290,33 @@ class StarSchemaResolver:
                     [f"Topology: Pure Many-side endpoint sink (0 non-bridge incoming One-side parents, {many_count} outgoing foreign keys to {', '.join(parents)})"]
                 )
 
+        # Step 3.5: Secondary Key / One-side Bridge (Dim-to-Dim & SCD Bridge)
+        # Disambiguates Dim *-bidir> 1 Bridge 1->* Fact and DimA *<->1 Bridge 1->* DimB
+        # from Galaxy Conformed Dimensions (FactA *<->1 Dim 1->* FactB).
+        fact_names = {t.name for t in self.tables_map.values() if t.role == TableRole.FACT}
+        for name, table in self.tables_map.items():
+            if table.role != TableRole.UNKNOWN:
+                continue
+            in_rels = incoming_one_rels[name]
+            if len(in_rels) >= 2:
+                bidi_non_fact_sources = {
+                    rel.from_table
+                    for rel in in_rels
+                    if rel.cross_filtering_behavior in self._BIDIRECTIONAL_FILTER_MODES
+                    and rel.from_table not in fact_names
+                }
+                distinct_sources = {rel.from_table for rel in in_rels}
+                if bidi_non_fact_sources and len(distinct_sources) >= 2:
+                    children_names = sorted(child_tables[name])
+                    self._assign_role(
+                        table, TableRole.BRIDGE, 0.95,
+                        [f"Bridge Table (Secondary Key / Dim-to-Dim): connects multiple entities ({', '.join(children_names)}) with incoming bidirectional filter from non-fact table"]
+                    )
+
         # Step 4: Dimension Tables Detection
         # Any table that is directly on the One-side of a Fact table (or connected to a Fact via an SCD bridge) is a DIMENSION.
         # Crucially: Even if this dimension has outgoing Many-to-One relationships to lookup/outrigger tables (Snowflake),
         # its primary identity in the semantic model is DIMENSION!
-        fact_names = {t.name for t in self.tables_map.values() if t.role == TableRole.FACT}
         bridge_names = {t.name for t in self.tables_map.values() if t.role == TableRole.BRIDGE}
 
         for name, table in self.tables_map.items():

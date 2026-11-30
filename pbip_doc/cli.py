@@ -1,5 +1,5 @@
 """
-Command-line interface (CLI) for pbip-doc-gen.
+Command-line interface (CLI) for pbip-doc.
 Vanilla Python - no third-party CLI dependencies required.
 """
 
@@ -10,15 +10,35 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from . import __version__
 from .parser import PBIPParser
-from .docgen import DocGenConfig, MarkdownDocGenerator, HtmlDocGenerator, WorkspaceDocGenerator
+from .docgen import DocGenConfig, WorkspaceDocGenerator
 from .codebase_scanner import CodebaseScanner
 
 
 def _load_cli_config(args, base_path: Optional[str] = None) -> DocGenConfig:
     """Helper to resolve DocGenConfig from --config, --set, local pbip_doc.config.json or defaults."""
     config_file = getattr(args, "config", None)
-    if config_file and os.path.exists(config_file):
+    if config_file:
+        cfg_path = Path(config_file)
+        if not cfg_path.exists():
+            print(f"[ERROR] Configuration file not found: {config_file}", file=sys.stderr)
+            sys.exit(1)
+        if not cfg_path.is_file():
+            print(f"[ERROR] Configuration path is not a file: {config_file}", file=sys.stderr)
+            sys.exit(1)
+
+    layout_config_file = getattr(args, "layout_config", None)
+    if layout_config_file:
+        lcfg_path = Path(layout_config_file)
+        if not lcfg_path.exists():
+            print(f"[ERROR] Layout configuration file not found: {layout_config_file}", file=sys.stderr)
+            sys.exit(1)
+        if not lcfg_path.is_file():
+            print(f"[ERROR] Layout configuration path is not a file: {layout_config_file}", file=sys.stderr)
+            sys.exit(1)
+
+    if config_file:
         config = DocGenConfig.load_from_file(config_file)
     else:
         if base_path:
@@ -33,24 +53,26 @@ def _load_cli_config(args, base_path: Optional[str] = None) -> DocGenConfig:
         for item in set_args:
             try:
                 k, v = DocGenConfig.parse_set_arg(item)
-                config.apply_overrides({k: v})
+                config.apply_overrides({k: v}, source="--set", strict=True)
             except Exception as e:
                 print(f"[ERROR] Failed to apply --set '{item}': {e}", file=sys.stderr)
                 sys.exit(1)
 
     # 3. CLI flag overrides (backward compatibility & ergonomical shortcuts)
+    if getattr(args, "no_read_models", False):
+        config.read_models = False
+
+    if getattr(args, "no_read_reports", False):
+        config.read_reports = False
+
     if getattr(args, "no_models", False) or getattr(args, "no_model", False):
         config.include_models = False
 
-    if getattr(args, "no_reports", False) or getattr(args, "no_report", False) or getattr(args, "no_visuals", False):
+    if getattr(args, "no_reports", False) or getattr(args, "no_report", False):
         config.include_reports = False
-        config.include_visual_docs = False
 
-    if getattr(args, "no_dataflow", False) or getattr(args, "no_dataflows", False):
-        config.include_dataflow = False
-        config.include_expression_chapter = False
-        config.include_expression_sidebar_chapter = False
-        config.include_expression_docs = False
+    if getattr(args, "no_etl", False):
+        config.include_etl = False
 
     if getattr(args, "include_auto_tables", False):
         config.exclude_auto_date_tables = False
@@ -77,9 +99,6 @@ def _load_cli_config(args, base_path: Optional[str] = None) -> DocGenConfig:
     if getattr(args, "project_name", None):
         config.project_name = args.project_name
 
-    if getattr(args, "report_dataset_name", None):
-        config.report_dataset_name = args.report_dataset_name
-
     if getattr(args, "format", None):
         config.output_format = args.format
 
@@ -103,6 +122,9 @@ def _load_cli_config(args, base_path: Optional[str] = None) -> DocGenConfig:
 
     if getattr(args, "no_diagrams", False):
         config.include_relationship_diagrams = False
+
+    if getattr(args, "max_global_diagram_tables", None) is not None:
+        config.max_global_diagram_tables = args.max_global_diagram_tables
 
     if getattr(args, "layout_config", None):
         config.layout_config_path = args.layout_config
@@ -134,7 +156,7 @@ def _add_config_arguments(p: argparse.ArgumentParser):
         "--set",
         action="append",
         metavar="KEY=VALUE",
-        help="Override a specific configuration setting (e.g. --set include_table_m_code=false). Can be repeated.",
+        help="Override a specific configuration setting (e.g. --set include_yaml_frontmatter=false). Can be repeated.",
     )
     p.add_argument(
         "--print-config",
@@ -162,10 +184,15 @@ def _add_config_arguments(p: argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Builds and returns the argparse ArgumentParser for pbip-doc-gen CLI."""
+    """Builds and returns the argparse ArgumentParser for pbip-doc CLI."""
     parser = argparse.ArgumentParser(
     prog="pbip-doc",
-    description="pbip-doc-gen: Power BI Project (PBIP) Documentation & Dependency Resolver Engine (Pure Standard Library Python)",
+    description="pbip-doc: Power BI Project (PBIP) Documentation & Dependency Resolver Engine (Pure Standard Library Python)",
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
@@ -236,22 +263,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_config_arguments(docgen_parser)
     docgen_parser.add_argument(
+    "--no-read-models",
+    dest="no_read_models",
+    action="store_true",
+    help="Ingestion Scope: skip scanning and ingesting semantic models into the knowledge graph",
+    )
+    docgen_parser.add_argument(
+    "--no-read-reports",
+    dest="no_read_reports",
+    action="store_true",
+    help="Ingestion Scope: skip scanning and ingesting reports into the knowledge graph",
+    )
+    docgen_parser.add_argument(
     "--no-model", "--no-models",
     dest="no_models",
     action="store_true",
-    help="Disable generation of semantic model documentation (tables, measures, functions, model overview)",
+    help="Publication Scope: disable generation of semantic model documentation (tables, measures, functions, model overview)",
     )
     docgen_parser.add_argument(
     "--no-report", "--no-reports",
     dest="no_reports",
     action="store_true",
-    help="Disable generation of report presentation documentation (pages, visuals, report overview)",
+    help="Publication Scope: disable generation of report presentation documentation (pages, visuals, report overview)",
     )
     docgen_parser.add_argument(
-    "--no-dataflow", "--no-dataflows",
-    dest="no_dataflow",
+    "--no-etl",
+    dest="no_etl",
     action="store_true",
-    help="Disable generation of Power Query ETL dataflow documentation (shared queries, expressions, dataflow overview)",
+    help="Publication Scope: disable generation of Power Query ETL documentation (shared queries, expressions, ETL overview)",
     )
     docgen_parser.add_argument(
     "--include-auto-tables",
@@ -273,54 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
     help="Omit YAML frontmatter at the top of markdown documents",
     )
     docgen_parser.add_argument(
-    "--no-m-code",
-    action="store_true",
-    help="Omit raw Power Query M code snippets from table documents",
-    )
-    docgen_parser.add_argument(
-    "--tables-dir",
-    default=None,
-    help="Subdirectory name for table markdowns (default: tables)",
-    )
-    docgen_parser.add_argument(
-    "--measures-dir",
-    default=None,
-    help="Subdirectory name for measure markdowns (default: measures)",
-    )
-    docgen_parser.add_argument(
-    "--functions-dir",
-    default=None,
-    help="Subdirectory name for UDF function markdowns (default: functions)",
-    )
-    docgen_parser.add_argument(
-    "--visuals-dir",
-    default=None,
-    help="Subdirectory name for report page and visual markdowns (default: visuals)",
-    )
-    docgen_parser.add_argument(
-    "--report-path",
-    default=None,
-    help="Explicit path to associated *.Report folder or report.json file",
-    )
-    docgen_parser.add_argument(
-    "--no-visuals",
-    action="store_true",
-    help="Disable generation of report page and visual documentation",
-    )
-    docgen_parser.add_argument(
-    "--no-visual-svg-maps",
-    action="store_true",
-    help="Disable generation of scaled SVG canvas mini-maps for visual documentation",
-    )
-    docgen_parser.add_argument(
     "--project-name",
     default=None,
     help="Explicit PBIP project name override for frontmatter indexing",
-    )
-    docgen_parser.add_argument(
-    "--report-dataset-name",
-    default=None,
-    help="Explicit remote/bound semantic model dataset name for report visual table/measure links",
     )
     docgen_parser.add_argument(
     "-f", "--format",
@@ -347,13 +341,20 @@ def build_parser() -> argparse.ArgumentParser:
     docgen_parser.add_argument(
     "--sidebar-icon",
     default=None,
-    help="Custom icon for HTML sidebar header: 'default' (pbip_doc_logo_large.svg), preset name ('pbip_doc_logo', 'cube', 'database', 'barchart', 'fabric', 'catalog'), path to .svg/.png file, or raw SVG snippet / Data-URI",
+    help="Custom icon for HTML sidebar header: 'default' (pbip_doc_logo_large.svg), preset name ('pbip_doc_logo', 'cube', 'database', 'barchart', 'fabric', 'catalog'), path to .svg/.png/.jpg/.webp/.gif file, inline <svg>/<img> snippet, or Data-URI",
     )
     docgen_parser.add_argument(
     "--no-diagrams", "--no-relationship-diagrams",
     dest="no_diagrams",
     action="store_true",
     help="Disable generation of SVG relationship diagrams in HTML documentation portal",
+    )
+    docgen_parser.add_argument(
+    "--max-global-diagram-tables",
+    dest="max_global_diagram_tables",
+    type=int,
+    default=None,
+    help="Maximum number of tables allowed in the global Star Schema SVG diagram before omitting it and rendering Star Cluster views only (default: 40; 0 always omits global diagram; < 0 disables limit)",
     )
     docgen_parser.add_argument(
     "--workspace-grouping",
@@ -366,11 +367,6 @@ def build_parser() -> argparse.ArgumentParser:
     type=int,
     default=None,
     help="Depth level for directory grouping when workspace-grouping is 'folder' (default: 1 for top-level domain folder)",
-    )
-    docgen_parser.add_argument(
-    "--workspace",
-    action="store_true",
-    help="Force multi-artifact workspace portal generation (models/ and reports/ layout)",
     )
 
     # Command: config
@@ -502,7 +498,7 @@ def main(argv=None):
             output_path.parent.mkdir(parents=True, exist_ok=True)
             with open(output_path, "w", encoding="utf-8") as f:
                 json.dump(report_model.to_dict(), f, indent=indent, ensure_ascii=False)
-            print(f"[SUCCESS] Report presentation metadata successfully extracted!")
+            print("[SUCCESS] Report presentation metadata successfully extracted!")
             print(f" -> Output written to: {output_path.resolve()}")
             print(f" -> Format: {report_model.format} | Pages: {report_model.summary.total_pages} | Visuals: {report_model.summary.total_visuals}")
             return 0
@@ -561,33 +557,14 @@ def main(argv=None):
         # Override specific docgen flags if explicitly provided
         if args.output_dir is not None:
             config.output_dir = args.output_dir
-        if args.tables_dir is not None:
-            config.tables_subdir = args.tables_dir
-        if args.measures_dir is not None:
-            config.measures_subdir = args.measures_dir
-        if args.functions_dir is not None:
-            config.functions_subdir = args.functions_dir
-        if getattr(args, "visuals_dir", None) is not None:
-            config.visuals_subdir = args.visuals_dir
-        if getattr(args, "report_path", None) is not None:
-            config.report_path = args.report_path
-        if getattr(args, "no_visuals", False):
-            config.include_visual_docs = False
-        if getattr(args, "no_visual_svg_maps", False):
-            config.include_visual_svg_maps = False
         if getattr(args, "project_name", None) is not None:
             config.project_name = args.project_name
-        if getattr(args, "report_dataset_name", None) is not None:
-            config.report_dataset_name = args.report_dataset_name
         if args.no_frontmatter:
-            config.include_table_yaml_frontmatter = False
-            config.include_measure_yaml_frontmatter = False
-            config.include_function_yaml_frontmatter = False
-            config.include_visual_yaml_frontmatter = False
-        if args.no_m_code:
-            config.include_table_m_code = False
+            config.include_yaml_frontmatter = False
         if getattr(args, "no_diagrams", False):
             config.include_relationship_diagrams = False
+        if getattr(args, "max_global_diagram_tables", None) is not None:
+            config.max_global_diagram_tables = args.max_global_diagram_tables
         if getattr(args, "workspace_grouping", None) is not None:
             config.workspace_grouping = args.workspace_grouping
         if getattr(args, "workspace_folder_depth", None) is not None:
@@ -595,104 +572,59 @@ def main(argv=None):
 
         out_fmt = (config.output_format or "html").lower()
         try:
-            print(f"[INFO] [1/4] Scanning workspace directory '{args.path}'...")
-            force_workspace = getattr(args, "workspace", False)
+            print(f"[INFO] [1/4] Scanning workspace path '{args.path}'...")
             scanner = CodebaseScanner(args.path, config=config)
             scan_result = scanner.scan(populate_symbols=True)
+            if scan_result.errors:
+                for err in scan_result.errors:
+                    print(f"[ERROR] {err}", file=sys.stderr)
+                return 1
             print(f"[INFO] [2/4] Discovered {len(scan_result.models)} semantic model(s), {len(scan_result.reports)} presentation report(s).")
 
-            is_workspace = force_workspace or (
-                not scan_result.is_single_artifact()
-                and (
-                    len(scan_result.models) > 1
-                    or len(scan_result.reports) > 1
-                    or (len(scan_result.models) == 1 and len(scan_result.reports) >= 1 and not Path(args.path).suffix.lower() in (".semanticmodel", ".report", ".bim", ".json"))
+            if scan_result.total_artifacts == 0:
+                print(
+                    f"[INFO] No artifacts ingested within current Ingestion Scope "
+                    f"(read_models={config.read_models}, read_reports={config.read_reports}). Nothing to generate."
                 )
-            )
+                return 0
 
-            if is_workspace:
-                print(f"[INFO] [3/4] Resolving cross-model inheritance, upstream lineage, and transitive dependencies...")
-                print(f"[INFO] [4/4] Generating workspace documentation ({out_fmt.upper()}) into '{config.output_dir}'...")
-                ws_generator = WorkspaceDocGenerator(config)
-                ws_generator.write_to_directory(scan_result, config.output_dir, out_fmt)
+            print("[INFO] [3/4] Resolving cross-model inheritance, upstream lineage, and transitive dependencies...")
+            print(f"[INFO] [4/4] Generating workspace documentation ({out_fmt.upper()}) into '{config.output_dir}'...")
+            ws_generator = WorkspaceDocGenerator(config)
+            ws_generator.write_to_directory(scan_result, config.output_dir, out_fmt)
 
-                if out_fmt in ("markdown", "both"):
-                    md_dir = f"{config.output_dir}/markdown" if out_fmt == "both" else config.output_dir
-                    print(f"[SUCCESS] Multi-Artifact Workspace Markdown documentation successfully generated in '{md_dir}'!")
-                    print(f" -> Master Catalog & Lineage Matrix: {md_dir}/README.md")
-                    if config.include_models:
-                        print(f" -> Semantic Models ({len(scan_result.models)}): {md_dir}/models/")
-                    if config.include_reports:
-                        print(f" -> Reports & Dashboards ({len(scan_result.reports)}): {md_dir}/reports/")
-                    print(f" -> Format: Modular Markdown + YAML Frontmatter (AI-RAG optimized)")
+            if out_fmt in ("markdown", "both"):
+                md_dir = f"{config.output_dir}/markdown" if out_fmt == "both" else config.output_dir
+                print(f"[SUCCESS] Workspace Markdown documentation successfully generated in '{md_dir}'!")
+                print(f" -> Master Catalog & Lineage Matrix: {md_dir}/README.md")
+                if config.include_models:
+                    print(f" -> Semantic Models ({len(scan_result.models)}): {md_dir}/models/")
+                if config.include_reports:
+                    print(f" -> Reports & Dashboards ({len(scan_result.reports)}): {md_dir}/reports/")
+                print(" -> Format: Modular Markdown + YAML Frontmatter (AI-RAG optimized)")
 
-                if out_fmt in ("html", "both"):
-                    html_dir = f"{config.output_dir}/html" if out_fmt == "both" else config.output_dir
+            if out_fmt in ("html", "both"):
+                html_dir = f"{config.output_dir}/html" if out_fmt == "both" else config.output_dir
+                is_aspx = config.html_ext_suffix == ".aspx"
+                print(f"[SUCCESS] Enterprise Wiki Portal successfully generated in '{html_dir}'!")
+                print(f" -> Portal Entry: {html_dir}/index{config.html_ext_suffix}")
+                if not is_aspx:
                     entry_uri = Path(f"{html_dir}/index{config.html_ext_suffix}").resolve().as_uri()
-                    print(f"[SUCCESS] Multi-Artifact Enterprise Wiki Portal successfully generated in '{html_dir}'!")
-                    print(f" -> Portal Entry: {html_dir}/index{config.html_ext_suffix}")
                     print(f" -> Open in Browser: {entry_uri}")
-                    if config.include_models:
-                        print(f" -> Semantic Models ({len(scan_result.models)}): {html_dir}/models/")
-                    if config.include_reports:
-                        print(f" -> Reports & Dashboards ({len(scan_result.reports)}): {html_dir}/reports/")
-                    print(f" -> Assets: CSS stylesheet (Zero-JS) ({html_dir}/assets/)")
-                    print(f" -> Format: Native HTML5 + Unified Accordion Tree (Zero dependencies, file:// safe)")
-            else:
-                print(f"[INFO] [3/4] Documenting single artifact at '{args.path}'...")
-                print(f"[INFO] [4/4] Writing documentation ({out_fmt.upper()}) into '{config.output_dir}'...")
-                if out_fmt in ("markdown", "both"):
-                    md_dir = f"{config.output_dir}/markdown" if out_fmt == "both" else config.output_dir
-                    md_generator = MarkdownDocGenerator(config)
-                    generated_docs = md_generator.write_to_directory(args.path, md_dir)
-                    table_docs = [p for p in generated_docs if p.startswith(config.tables_subdir)]
-                    measure_docs = [p for p in generated_docs if p.startswith(config.measures_subdir)]
-                    function_docs = [p for p in generated_docs if p.startswith(config.functions_subdir)]
-                    visual_docs = [p for p in generated_docs if p.startswith(config.visuals_subdir) and p.endswith(".md")]
-                    svg_docs = [p for p in generated_docs if p.startswith(config.visuals_subdir) and p.endswith(".svg")]
-                    index_doc = next((p for p in generated_docs if "/" not in p and "\\" not in p and p.endswith(".md")), "INDEX.md")
-                    print(f"[SUCCESS] Markdown documentation successfully generated in '{md_dir}'!")
-                    print(f" -> Index: {md_dir}/{index_doc}")
-                    print(f" -> Tables: {len(table_docs)} dedicated Markdown files ({md_dir}/{config.tables_subdir}/)")
-                    print(f" -> Measures: {len(measure_docs)} dedicated Markdown files ({md_dir}/{config.measures_subdir}/)")
-                    if function_docs:
-                        print(f" -> Functions: {len(function_docs)} dedicated Markdown files ({md_dir}/{config.functions_subdir}/)")
-                    if visual_docs:
-                        print(f" -> Visuals: {len(visual_docs)} dedicated Page Markdown files ({md_dir}/{config.visuals_subdir}/)")
-                    if svg_docs:
-                        print(f" -> Visual Maps: {len(svg_docs)} scaled SVG canvas mini-maps ({md_dir}/{config.visuals_subdir}/{config.visual_assets_subdir}/)")
-                    elif not config.include_visual_docs:
-                        print(f" -> Visuals: Disabled (--no-visuals)")
-                    print(f" -> Format: Pure Markdown + YAML Frontmatter (AI-RAG optimized)")
-
-                if out_fmt in ("html", "both"):
-                    html_dir = f"{config.output_dir}/html" if out_fmt == "both" else config.output_dir
-                    html_generator = HtmlDocGenerator(config)
-                    generated_html = html_generator.write_to_directory(args.path, html_dir)
-                    table_html = [p for p in generated_html if p.startswith(config.tables_subdir) and p.endswith(config.html_ext_suffix)]
-                    measure_html = [p for p in generated_html if p.startswith(config.measures_subdir) and p.endswith(config.html_ext_suffix)]
-                    function_html = [p for p in generated_html if p.startswith(config.functions_subdir) and p.endswith(config.html_ext_suffix)]
-                    visual_html = [p for p in generated_html if p.startswith(config.visuals_subdir) and p.endswith(config.html_ext_suffix)]
-                    svg_html = [p for p in generated_html if p.startswith(config.visuals_subdir) and p.endswith(".svg")]
-                    entry_uri = Path(f"{html_dir}/index{config.html_ext_suffix}").resolve().as_uri()
-                    print(f"[SUCCESS] Native HTML Wiki Documentation successfully generated in '{html_dir}'!")
-                    print(f" -> Portal Entry: {html_dir}/index{config.html_ext_suffix}")
-                    print(f" -> Open in Browser: {entry_uri}")
-                    print(f" -> Tables: {len(table_html)} dedicated HTML pages ({html_dir}/{config.tables_subdir}/)")
-                    print(f" -> Measures: {len(measure_html)} dedicated HTML pages ({html_dir}/{config.measures_subdir}/)")
-                    if function_html:
-                        print(f" -> Functions: {len(function_html)} dedicated HTML pages ({html_dir}/{config.functions_subdir}/)")
-                    if visual_html:
-                        print(f" -> Visuals: {len(visual_html)} dedicated Page HTML files ({html_dir}/{config.visuals_subdir}/)")
-                    if svg_html:
-                        print(f" -> Visual Maps: {len(svg_html)} scaled SVG canvas mini-maps ({html_dir}/{config.visuals_subdir}/{config.visual_assets_subdir}/)")
-                    print(f" -> Assets: CSS stylesheet (Zero-JS) ({html_dir}/assets/)")
-                    print(f" -> Format: Native HTML5 + Responsive Enterprise Wiki Portal (Zero dependencies, file:// safe)")
+                if config.include_models:
+                    print(f" -> Semantic Models ({len(scan_result.models)}): {html_dir}/models/")
+                if config.include_reports:
+                    print(f" -> Reports & Dashboards ({len(scan_result.reports)}): {html_dir}/reports/")
+                print(f" -> Assets: CSS stylesheet (Zero-JS) ({html_dir}/assets/)")
+                if is_aspx:
+                    print(" -> Format: SharePoint-ready .aspx (Zero-JS HTML5) — upload output folder to a SharePoint Document Library for browser rendering")
+                else:
+                    print(" -> Format: Native HTML5 + Unified Accordion Tree (Zero dependencies, file:// safe)")
 
             print(f" -> Auto Date Tables Excluded: {'Yes (default)' if config.exclude_auto_date_tables else 'No (included)'}")
             print(f" -> Inherited Entities Published: {'Yes' if config.include_inherited_entities else 'No (out of scope by default)'}")
             if not config.include_relationship_diagrams:
-                print(f" -> Relationship Diagrams: Disabled via flag (--no-diagrams)")
+                print(" -> Relationship Diagrams: Disabled via flag (--no-diagrams)")
             if config.base_doc_url:
                 print(f" -> Base Doc URL: {config.base_doc_url}")
             if config.external_docs_base_url:
@@ -720,7 +652,7 @@ def main(argv=None):
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(model.to_dict(), f, indent=indent, ensure_ascii=False)
 
-        print(f"[SUCCESS] Semantic model successfully parsed and enriched!")
+        print("[SUCCESS] Semantic model successfully parsed and enriched!")
         print(f" -> Output written to: {output_path.resolve()}")
         print(f" -> Tables: {len(model.tables)} | Measures: {len(model.measures)} | Expressions: {len(model.expressions)} | Functions: {len(model.functions)} | Relationships: {len(model.relationships)}")
         if model.excluded_tables_count > 0:

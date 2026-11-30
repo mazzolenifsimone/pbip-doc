@@ -5,6 +5,7 @@ Produces modular, AI-RAG-optimized and human-readable Markdown documents with YA
 
 from .config import DocGenConfig
 from .link_resolver import PublicationScope, LinkResolver
+from .route_manifest import RouteTarget, RouteManifest
 from .section_engine import DocSection, assemble_markdown_document, assemble_html_document, DEFAULT_PAGE_HTML_TEMPLATE
 from .layout_engine import (
     BlockLayout,
@@ -17,20 +18,25 @@ from .layout_engine import (
     render_document_html,
     get_default_layout_json,
 )
-from .table_doc import TableDocBuilder
-from .measure_doc import MeasureDocBuilder
-from .function_doc import FunctionDocBuilder
-from .expression_doc import ExpressionDocBuilder
-from .index_doc import IndexDocBuilder
-from .visual_doc import PageVisualDocBuilder, VisualDocLabels
-from .engine import MarkdownDocGenerator
-from .html_engine import HtmlDocGenerator
-from .workspace_engine import WorkspaceDocGenerator, WorkspaceHtmlLayoutBuilder
+from .markdown.table import TableDocBuilder
+from .markdown.measure import MeasureDocBuilder
+from .markdown.function import FunctionDocBuilder
+from .markdown.expression import ExpressionDocBuilder
+from .markdown.index import IndexDocBuilder
+from .markdown.visual import PageVisualDocBuilder, VisualDocLabels
+from .markdown.report import ReportDocBuilder, WorkspaceIndexDocBuilder
+from .markdown.engine import MarkdownDocGenerator
+from .html.layout import WorkspaceHtmlLayoutBuilder
+from .html.report import HtmlReportBuilder, HtmlWorkspaceIndexBuilder
+from .html.engine import HtmlDocGenerator
+from .workspace_engine import WorkspaceDocGenerator
 
 __all__ = [
     "DocGenConfig",
     "PublicationScope",
     "LinkResolver",
+    "RouteTarget",
+    "RouteManifest",
     "DocSection",
     "assemble_markdown_document",
     "assemble_html_document",
@@ -42,8 +48,12 @@ __all__ = [
     "IndexDocBuilder",
     "PageVisualDocBuilder",
     "VisualDocLabels",
+    "ReportDocBuilder",
+    "WorkspaceIndexDocBuilder",
     "MarkdownDocGenerator",
     "HtmlDocGenerator",
+    "HtmlReportBuilder",
+    "HtmlWorkspaceIndexBuilder",
     "WorkspaceDocGenerator",
     "WorkspaceHtmlLayoutBuilder",
     "BlockLayout",

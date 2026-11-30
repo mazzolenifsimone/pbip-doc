@@ -35,7 +35,7 @@ from pbip_doc.report_parser import (
     _extract_field_details,
 )
 from pbip_doc.docgen.config import DocGenConfig
-from pbip_doc.docgen.visual_doc import PageVisualDocBuilder
+from pbip_doc.docgen.markdown.visual import PageVisualDocBuilder
 
 
 class TestReportParser(unittest.TestCase):
@@ -904,7 +904,7 @@ class TestReportVisualDocgen(unittest.TestCase):
         )
 
     def test_page_visual_doc_builder(self):
-        from pbip_doc.docgen.visual_doc import PageVisualDocBuilder
+        from pbip_doc.docgen.markdown.visual import PageVisualDocBuilder
         from pbip_doc.docgen.config import DocGenConfig
 
         report = self._create_mock_report_model()
@@ -947,7 +947,7 @@ class TestReportVisualDocgen(unittest.TestCase):
         self.assertIn("1", md)
 
     def test_page_visual_doc_builder_custom_base_url(self):
-        from pbip_doc.docgen.visual_doc import PageVisualDocBuilder
+        from pbip_doc.docgen.markdown.visual import PageVisualDocBuilder
         from pbip_doc.docgen.config import DocGenConfig
 
         report = self._create_mock_report_model()
@@ -973,7 +973,7 @@ class TestReportVisualDocgen(unittest.TestCase):
         )
 
     def test_index_doc_builder_includes_report_catalog(self):
-        from pbip_doc.docgen.index_doc import IndexDocBuilder
+        from pbip_doc.docgen.markdown.index import IndexDocBuilder
         from pbip_doc.docgen.config import DocGenConfig
 
         report = self._create_mock_report_model()
@@ -1059,15 +1059,15 @@ class TestReportVisualDocgen(unittest.TestCase):
         gen = MarkdownDocGenerator(cfg)
         docs = gen.generate_all_documents(pbip_root)
 
-        self.assertIn("AdventureWorks.md", docs)
+        self.assertIn("README.md", docs)
         self.assertIn("tables/Sales.md", docs)
         self.assertIn("measures/Sales/Cost.md", docs)
         self.assertIn("visuals/Overview.md", docs)
         self.assertIn("visuals/assets/Overview/v1.svg", docs)
-        self.assertIn("## Report Presentation & Visuals: `AdventureWorks`", docs["AdventureWorks.md"])
+        self.assertIn("## Report Presentation & Visuals: `AdventureWorks`", docs["README.md"])
 
         # Check pbip_project frontmatter across all document types
-        self.assertIn("pbip_project: AdventureWorks", docs["AdventureWorks.md"])
+        self.assertIn("pbip_project: AdventureWorks", docs["README.md"])
         self.assertIn("pbip_project: AdventureWorks", docs["tables/Sales.md"])
         self.assertIn("pbip_project: AdventureWorks", docs["measures/Sales/Cost.md"])
 
@@ -1080,19 +1080,19 @@ class TestReportVisualDocgen(unittest.TestCase):
         self.assertIn("**Indicative Position**:", overview_md)
         self.assertNotIn("**Applicable Filter Perimeter**:", overview_md)
 
-        # 2. Test generation with include_visual_docs=False
-        cfg_novis = DocGenConfig(include_visual_docs=False)
-        gen_novis = MarkdownDocGenerator(cfg_novis)
-        docs_novis = gen_novis.generate_all_documents(pbip_root)
+        # 2. Test generation with include_reports=False
+        cfg_norep = DocGenConfig(include_reports=False)
+        gen_norep = MarkdownDocGenerator(cfg_norep)
+        docs_norep = gen_norep.generate_all_documents(pbip_root)
 
-        self.assertIn("AdventureWorks.md", docs_novis)
-        self.assertNotIn("visuals/Overview.md", docs_novis)
-        self.assertNotIn("visuals/assets/Overview/v1.svg", docs_novis)
-        self.assertNotIn("## Report Presentation & Visuals", docs_novis["AdventureWorks.md"])
+        self.assertIn("README.md", docs_norep)
+        self.assertNotIn("visuals/Overview.md", docs_norep)
+        self.assertNotIn("visuals/assets/Overview/v1.svg", docs_norep)
+        self.assertNotIn("## Report Presentation & Visuals", docs_norep["README.md"])
 
     def test_visual_svg_map_specifications(self):
         """Tests that generated SVG mini-maps comply with dark gray, 80% transparency, and square corner specs."""
-        from pbip_doc.docgen.visual_doc import PageVisualDocBuilder
+        from pbip_doc.docgen.markdown.visual import PageVisualDocBuilder
         from pbip_doc.docgen.config import DocGenConfig
 
         report = self._create_mock_report_model()
@@ -1135,55 +1135,34 @@ class TestReportVisualDocgen(unittest.TestCase):
         self.assertEqual(len(assets), 2)
         self.assertTrue(any(k.endswith(".svg") for k in assets.keys()))
 
-    def test_visual_doc_labels_abstraction_and_text_fallback(self):
-        """Tests that VisualDocLabels are centralized and used consistently in both table mode and text list fallback mode."""
-        from pbip_doc.docgen.visual_doc import PageVisualDocBuilder, VisualDocLabels
+    def test_visual_doc_labels_abstraction_and_markdown_structure(self):
+        """Tests that VisualDocLabels are centralized and rendered cleanly alongside SVG mini-maps in pure Markdown."""
+        from pbip_doc.docgen.markdown.visual import PageVisualDocBuilder, VisualDocLabels
         from pbip_doc.docgen.config import DocGenConfig
 
         report = self._create_mock_report_model()
         page = report.pages[0]
 
-        # 1. Mode with SVG Maps (Pure Markdown with image)
-        cfg_table = DocGenConfig(include_visual_svg_maps=True)
-        builder_table = PageVisualDocBuilder(page=page, report_model=report, config=cfg_table)
-        md_table = builder_table.build_markdown()
+        cfg = DocGenConfig()
+        builder = PageVisualDocBuilder(page=page, report_model=report, config=cfg)
+        md_out = builder.build_markdown()
 
-        # Check pure markdown image syntax and absence of raw HTML
-        self.assertIn("![Shape with Metric - Canvas Location](assets/Executive_Overview/v2_shape_dynamic.svg)", md_table)
-        self.assertNotIn("<img", md_table)
-        self.assertNotIn("<div", md_table)
-        self.assertNotIn("<br", md_table)
-        self.assertIn(f"**{VisualDocLabels.LABEL_VISUAL_TYPE}**:", md_table)
-        self.assertIn(f"**{VisualDocLabels.LABEL_INDICATIVE_POSITION}**:", md_table)
-        self.assertIn(f"**{VisualDocLabels.LABEL_EVALUATED_METRICS}**:", md_table)
-        self.assertIn(f"**{VisualDocLabels.LABEL_SLICING_DIMENSIONS}**:", md_table)
-        self.assertNotIn(VisualDocLabels.LABEL_FILTER_PERIMETER, md_table)
-        self.assertIn(VisualDocLabels.LABEL_FILTER_PANE_REPORT, md_table)
-        self.assertIn(VisualDocLabels.LABEL_FILTER_PANE_PAGE, md_table)
-        self.assertIn(VisualDocLabels.LABEL_INTERACTIVE_FILTERS, md_table)
-        self.assertIn(f"**{VisualDocLabels.LABEL_VISUAL_LEVEL_FILTERS}**:", md_table)
-        self.assertIn(VisualDocLabels.BADGE_VISIBLE, md_table)
-        self.assertIn(VisualDocLabels.BADGE_UNLOCKED, md_table)
-
-        # 2. Mode without SVG Maps (Standard Markdown bullet list fallback)
-        cfg_text = DocGenConfig(include_visual_svg_maps=False)
-        builder_text = PageVisualDocBuilder(page=page, report_model=report, config=cfg_text)
-        md_text = builder_text.build_markdown()
-
-        # Check bullet list structure without image
-        self.assertNotIn("![Shape with Metric - Canvas Location]", md_text)
-        self.assertNotIn("<img", md_text)
-        self.assertNotIn("<div", md_text)
-        self.assertNotIn("<br", md_text)
-        self.assertIn(f"- **{VisualDocLabels.LABEL_VISUAL_TYPE}**:", md_text)
-        self.assertIn(f"- **{VisualDocLabels.LABEL_INDICATIVE_POSITION}**:", md_text)
-        self.assertIn(f"- **{VisualDocLabels.LABEL_EVALUATED_METRICS}**:", md_text)
-        self.assertIn(f"- **{VisualDocLabels.LABEL_SLICING_DIMENSIONS}**:", md_text)
-        self.assertNotIn(VisualDocLabels.LABEL_FILTER_PERIMETER, md_text)
-        self.assertIn(VisualDocLabels.LABEL_FILTER_PANE_REPORT, md_text)
-        self.assertIn(VisualDocLabels.LABEL_FILTER_PANE_PAGE, md_text)
-        self.assertIn(VisualDocLabels.LABEL_INTERACTIVE_FILTERS, md_text)
-        self.assertIn(f"- **{VisualDocLabels.LABEL_VISUAL_LEVEL_FILTERS}**:", md_text)
+        # Check pure markdown image syntax and bullet list structure without raw HTML
+        self.assertIn("![Shape with Metric - Canvas Location](assets/Executive_Overview/v2_shape_dynamic.svg)", md_out)
+        self.assertNotIn("<img", md_out)
+        self.assertNotIn("<div", md_out)
+        self.assertNotIn("<br", md_out)
+        self.assertIn(f"- **{VisualDocLabels.LABEL_VISUAL_TYPE}**:", md_out)
+        self.assertIn(f"- **{VisualDocLabels.LABEL_INDICATIVE_POSITION}**:", md_out)
+        self.assertIn(f"- **{VisualDocLabels.LABEL_EVALUATED_METRICS}**:", md_out)
+        self.assertIn(f"- **{VisualDocLabels.LABEL_SLICING_DIMENSIONS}**:", md_out)
+        self.assertNotIn(VisualDocLabels.LABEL_FILTER_PERIMETER, md_out)
+        self.assertIn(VisualDocLabels.LABEL_FILTER_PANE_REPORT, md_out)
+        self.assertIn(VisualDocLabels.LABEL_FILTER_PANE_PAGE, md_out)
+        self.assertIn(VisualDocLabels.LABEL_INTERACTIVE_FILTERS, md_out)
+        self.assertIn(f"- **{VisualDocLabels.LABEL_VISUAL_LEVEL_FILTERS}**:", md_out)
+        self.assertIn(VisualDocLabels.BADGE_VISIBLE, md_out)
+        self.assertIn(VisualDocLabels.BADGE_UNLOCKED, md_out)
 
 
 class TestReportExternalSourcesLinking(unittest.TestCase):
@@ -1308,13 +1287,12 @@ class TestReportExternalSourcesLinking(unittest.TestCase):
 
         md = builder.build_markdown()
 
-        # 1. Check table link points to external model URL
-        expected_table_url = "https://docs.company.internal/bi/models/RetailAS/tables/DimRemoteStore.md"
-        self.assertIn(f"[DimRemoteStore]({expected_table_url}) *(Inherited Entity)*", md)
+        # 1. Check table link points to external model root URL (ARC-028)
+        expected_root_url = "https://docs.company.internal/bi/models/RetailAS"
+        self.assertIn(f"[DimRemoteStore]({expected_root_url}) *(Inherited Entity)*", md)
 
-        # 2. Check measure link points to external measure URL
-        expected_measure_url = "https://docs.company.internal/bi/models/RetailAS/measures/DimRemoteStore/RemoteRevenue.md"
-        self.assertIn(f"[[RemoteRevenue]]({expected_measure_url}) *(External)*", md)
+        # 2. Check measure link points to external model root URL (ARC-028)
+        self.assertIn(f"[[RemoteRevenue]]({expected_root_url}) *(External)*", md)
 
     def test_visual_doc_fallback_when_external_not_configured(self):
         """Verifies that unmapped external tables/measures render safely without emitting 404 links."""

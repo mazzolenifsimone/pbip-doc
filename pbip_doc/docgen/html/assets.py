@@ -1,7 +1,10 @@
 """
-Static CSS and JavaScript assets for native HTML documentation portal.
-Enterprise C-Level executive aesthetic: neutral palette, clean borders, professional typography.
-Zero third-party dependencies, zero CDN requests, 100% air-gap and file:// protocol safe.
+Static CSS and Zero-JS Asset Providers for Native HTML Documentation Portal.
+
+Owns: STYLE_CSS, get_html_css, get_html_js, and light/dark CSS token definitions.
+Inputs: Theme mode ('auto', 'light', 'dark').
+Outputs: Self-contained CSS stylesheet strings (zero CDN requests, 0 <script> tags, SharePoint/ASPX safe).
+Depends on: textwrap (stdlib).
 """
 
 import textwrap

@@ -3,7 +3,7 @@ pbip-doc
 Automatic documentation generator and semantic dependency resolver for Power BI Project (PBIP) files.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .model_schema import (
     PBIPSemanticModel,
@@ -11,6 +11,11 @@ from .model_schema import (
     ColumnDefinition,
     RelationshipDefinition,
     MeasureDefinition,
+    CalculationItemDefinition,
+    HierarchyLevelDefinition,
+    HierarchyDefinition,
+    PerspectiveDefinition,
+    CultureDefinition,
     PowerQuerySource,
     PowerQueryLineageNode,
     PowerQueryMergeJoin,
@@ -23,7 +28,8 @@ from .star_schema import StarSchemaResolver
 from .measure_analyzer import MeasureDependencyResolver
 from .docgen import DocGenConfig, MarkdownDocGenerator, HtmlDocGenerator, WorkspaceDocGenerator
 from .codebase_scanner import CodebaseScanner, WorkspaceScanResult
-from .dax_formatter import format_dax, strip_dax_comments
+from .dax_lexer import DaxToken, tokenize_dax, strip_dax_comments
+from .dax_formatter import format_dax
 from .m_formatter import format_m, strip_m_comments
 
 __all__ = [
@@ -32,6 +38,11 @@ __all__ = [
     "ColumnDefinition",
     "RelationshipDefinition",
     "MeasureDefinition",
+    "CalculationItemDefinition",
+    "HierarchyLevelDefinition",
+    "HierarchyDefinition",
+    "PerspectiveDefinition",
+    "CultureDefinition",
     "PowerQuerySource",
     "PowerQueryLineageNode",
     "PowerQueryMergeJoin",
@@ -47,6 +58,8 @@ __all__ = [
     "WorkspaceDocGenerator",
     "CodebaseScanner",
     "WorkspaceScanResult",
+    "DaxToken",
+    "tokenize_dax",
     "format_dax",
     "strip_dax_comments",
     "format_m",

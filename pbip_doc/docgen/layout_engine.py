@@ -7,7 +7,6 @@ Enables declarative composition, reordering, grouping, and styling of documentat
 from dataclasses import dataclass, field
 import html
 import json
-import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, Set
 
@@ -83,6 +82,20 @@ DEFAULT_LAYOUT_CONFIG: Dict[str, Dict[str, Any]] = {
                 "label": "DAX Calculated Columns",
                 "blocks": [
                     {"id": "calc_cols_block", "functions": ["calculated_columns"]}
+                ]
+            },
+            {
+                "id": "tab-calc-items",
+                "label": "Calculation Items",
+                "blocks": [
+                    {"id": "calc_items_block", "functions": ["calculation_items"]}
+                ]
+            },
+            {
+                "id": "tab-hierarchies",
+                "label": "Hierarchies",
+                "blocks": [
+                    {"id": "hierarchies_block", "functions": ["hierarchies"]}
                 ]
             },
             {
@@ -204,7 +217,6 @@ DEFAULT_LAYOUT_CONFIG: Dict[str, Dict[str, Any]] = {
                     {"id": "params_block", "functions": ["function_parameters"]},
                     {"id": "inline_block", "functions": ["inline_definition"]},
                     {"id": "steps_m_block", "functions": ["lineage_steps", "power_query_m"]},
-                    {"id": "unused_block", "functions": ["unused_steps"]},
                 ]
             },
             {
@@ -299,6 +311,7 @@ DEFAULT_LAYOUT_CONFIG: Dict[str, Dict[str, Any]] = {
                     {"id": "loaded_block", "functions": ["loaded_tables"]},
                     {"id": "staging_block", "functions": ["staging_queries"]},
                     {"id": "params_funcs_block", "functions": ["parameters_and_functions"]},
+                    {"id": "topology_block", "functions": ["topology"]},
                 ]
             },
             {
@@ -417,54 +430,6 @@ def normalize_document_layout(raw_layout: Any, doc_type: str) -> DocumentLayout:
     return normalize_document_layout(DEFAULT_LAYOUT_CONFIG.get(doc_type, {}), doc_type)
 
 
-# ---------------------------------------------------------------------------
-# Declarative Opt-In Tabs (AI RAG Semantic Context)
-# ---------------------------------------------------------------------------
-
-RAG_OPT_IN_FLAGS: Dict[str, str] = {
-    "table": "include_table_rag_hints",
-    "measure": "include_measure_rag_hints",
-    "function": "include_function_rag_hints",
-    "expression": "include_expression_rag_hints",
-}
-
-RAG_DECLARATIVE_TAB = TabLayout(
-    id="tab-rag",
-    label="Semantic Context",
-    blocks=[BlockLayout(id="rag_block", functions=["rag"])],
-)
-
-
-def resolve_declarative_opt_in_tabs(
-    layout: DocumentLayout,
-    doc_type: str,
-    config: Optional[Any] = None,
-) -> DocumentLayout:
-    """
-    Pure declarative resolution for opt-in documentation tabs (e.g. AI RAG semantic hints).
-    Applies immutable functional composition without runtime deepcopy or procedural tree mutations.
-    """
-    if config is None:
-        return layout
-
-    flag_name = RAG_OPT_IN_FLAGS.get(doc_type)
-    if not (flag_name and getattr(config, flag_name, False)):
-        return layout
-
-    has_rag = any(
-        any(fn in ("rag", "rag_context") for fn in b.functions)
-        for t in layout.tabs
-        for b in t.blocks
-    )
-    if has_rag:
-        return layout
-
-    return DocumentLayout(
-        document_type=layout.document_type,
-        tabs=list(layout.tabs) + [RAG_DECLARATIVE_TAB],
-    )
-
-
 def get_effective_document_layout(
     doc_type: str,
     config: Optional[Any] = None,
@@ -490,35 +455,110 @@ def get_effective_document_layout(
     else:
         layout = normalize_document_layout(DEFAULT_LAYOUT_CONFIG.get(doc_type, {}), doc_type)
 
-    return resolve_declarative_opt_in_tabs(layout, doc_type, config)
+    return layout
 
 
 # ---------------------------------------------------------------------------
-# Card Extraction & Multi-Function Block Assembly
+# Card Rendering & Multi-Function Block Assembly
 # ---------------------------------------------------------------------------
 
-def extract_card_content(card_html: str) -> Tuple[Optional[str], str]:
+def render_section_card(
+    section: Any,
+    block_id: Optional[str] = None,
+    block_title: Optional[str] = None,
+    block_css_class: Optional[str] = None,
+) -> str:
     """
-    Extracts the title and inner body HTML from a rendered .content-card div.
-    Returns (card_title, inner_html).
+    Wraps a DocSection's inner body HTML into a .content-card container
+    using structured section metadata (no regex HTML manipulation).
     """
-    if not card_html or not card_html.strip():
-        return None, ""
+    raw_html = section.content.strip() if section.content else ""
+    if not raw_html:
+        return ""
+    if not getattr(section, "wrap_card", True):
+        return raw_html
 
-    clean = card_html.strip()
-    match = re.search(r'<h3 class="content-card-title">(.*?)</h3>', clean, re.DOTALL)
-    title = match.group(1).strip() if match else None
+    cls_parts = ["content-card"]
+    sec_css = (getattr(section, "card_css_class", "") or "").strip()
+    if sec_css:
+        cls_parts.append(sec_css)
+    if block_css_class and block_css_class.strip():
+        cls_parts.append(block_css_class.strip())
+    card_class_attr = " ".join(cls_parts)
 
-    # Strip opening <div class="content-card..."> and closing </div>
-    inner = clean
-    inner = re.sub(r'^\s*<div\b[^>]*class="[^"]*content-card[^"]*"[^>]*>', '', inner, count=1)
-    inner = re.sub(r'</div>\s*$', '', inner, count=1)
+    sec_card_id = getattr(section, "card_id", None)
+    eff_id = sec_card_id or (f"block-{block_id}" if block_id else None)
+    id_attr = f' id="{html.escape(eff_id)}"' if eff_id else ""
 
-    # Strip the <h3 class="content-card-title"> if it was at the top of inner
-    if match:
-        inner = re.sub(r'^\s*<h3 class="content-card-title">.*?</h3>', '', inner, count=1, flags=re.DOTALL)
+    sec_title_html = getattr(section, "title_html", None)
+    sec_title = getattr(section, "title", None) or getattr(section, "nav_label", None)
 
-    return title, inner.strip()
+    if block_title:
+        h3_inner = html.escape(block_title)
+    elif sec_title_html is not None:
+        h3_inner = sec_title_html
+    elif sec_title:
+        h3_inner = html.escape(sec_title)
+    else:
+        h3_inner = ""
+
+    title_block = f'          <h3 class="content-card-title">{h3_inner}</h3>\n' if h3_inner else ""
+    return (
+        f'        <div class="{card_class_attr}"{id_attr}>\n'
+        f'{title_block}'
+        f'          {raw_html}\n'
+        f'        </div>'
+    )
+
+
+def _render_multi_section_card(
+    fn_outputs: List[Tuple[str, Any]],
+    block_id: Optional[str] = None,
+    block_title: Optional[str] = None,
+    block_css_class: Optional[str] = None,
+) -> str:
+    """
+    Combines 2 or more wrap_card=True DocSection objects into a single .content-card
+    containing .content-block-section subsections.
+    """
+    items: List[str] = []
+    for fn_id, sec in fn_outputs:
+        inner_body = sec.content.strip()
+        if sec.title_html:
+            sub_inner = sec.title_html
+        else:
+            title_text = sec.title or sec.nav_label or fn_id.replace("_", " ").title()
+            sub_inner = html.escape(title_text) if title_text else ""
+
+        subtitle_html = (
+            f'            <h4 class="content-block-subtitle">{sub_inner}</h4>\n'
+            if sub_inner
+            else ""
+        )
+        item_html = (
+            f'          <div class="content-block-section" id="fn-{html.escape(fn_id)}">\n'
+            f'{subtitle_html}'
+            f'            {inner_body}\n'
+            f'          </div>'
+        )
+        items.append(item_html)
+
+    cls_parts = ["content-card"]
+    if block_css_class and block_css_class.strip():
+        cls_parts.append(block_css_class.strip())
+    card_class_attr = " ".join(cls_parts)
+    id_attr = f' id="block-{html.escape(block_id)}"' if block_id else ""
+    block_title_html = (
+        f'          <h3 class="content-card-title">{html.escape(block_title)}</h3>\n'
+        if block_title
+        else ""
+    )
+    joined_items = "\n".join(items)
+    return (
+        f'        <div class="{card_class_attr}"{id_attr}>\n'
+        f'{block_title_html}{joined_items}\n'
+        f'        </div>'
+    )
 
 
 def render_block(
@@ -528,12 +568,14 @@ def render_block(
     """
     Renders a single Block (Riquadro).
     Executes all functions listed in block.functions.
-    If multiple functions are present, combines their outputs into a single .content-card (riquadro unico).
+    If multiple wrap_card=True functions are present, combines contiguous runs into .content-card containers.
+    Sections with wrap_card=False (which manage their own .content-card elements) are emitted directly
+    outside any outer .content-card to prevent nested cards.
     If all functions return empty/None, returns None.
     """
     from .section_engine import DocSection
 
-    fn_outputs: List[Tuple[str, str, Optional[str]]] = []  # (fn_id, raw_content, title)
+    fn_outputs: List[Tuple[str, DocSection]] = []
 
     for fn_id in block.functions:
         fn = registry.get(fn_id)
@@ -549,71 +591,98 @@ def render_block(
 
         if isinstance(res, DocSection):
             raw_content = res.content.strip() if res.content else ""
-            res_title = res.title or res.nav_label
-        elif isinstance(res, str):
-            raw_content = res.strip()
-            res_title = None
+            if not raw_content:
+                continue
+            sec = res
         else:
-            raw_content = str(res).strip()
-            res_title = None
+            raw_content = res.strip() if isinstance(res, str) else str(res).strip()
+            if not raw_content:
+                continue
+            sec = DocSection(section_id=fn_id, title="", content=raw_content)
 
-        if raw_content:
-            fn_outputs.append((fn_id, raw_content, res_title))
+        fn_outputs.append((fn_id, sec))
 
     if not fn_outputs:
         return None
 
-    css_cls = f" {block.css_class}" if block.css_class else ""
-
-    # Case 1: Exactly 1 function in block -> preserve card as is
+    # Case 1: Exactly 1 function in block -> wrap cleanly via render_section_card
     if len(fn_outputs) == 1:
-        fn_id, raw_html, res_title = fn_outputs[0]
-        if 'class="content-card' in raw_html:
-            if block.title:
-                if '<h3 class="content-card-title">' in raw_html:
-                    raw_html = re.sub(
-                        r'<h3 class="content-card-title">.*?</h3>',
-                        f'<h3 class="content-card-title">{html.escape(block.title)}</h3>',
-                        raw_html,
-                        count=1,
-                        flags=re.DOTALL,
-                    )
-            if 'id="block-' not in raw_html and block.id:
-                if not re.search(r'<div\b[^>]*\bid="[^"]*"', raw_html):
-                    raw_html = re.sub(
-                        r'<div\b([^>]*class="[^"]*content-card[^"]*")',
-                        f'<div id="block-{html.escape(block.id)}"\\1',
-                        raw_html,
-                        count=1,
-                    )
-            return raw_html
+        _, sec = fn_outputs[0]
+        return render_section_card(
+            sec,
+            block_id=block.id,
+            block_title=block.title,
+            block_css_class=block.css_class,
+        )
+
+    # Case 2: 2 or more functions -> group contiguous wrap_card=True runs, emit wrap_card=False outside
+    if all(getattr(sec, "wrap_card", True) for _, sec in fn_outputs):
+        return _render_multi_section_card(
+            fn_outputs,
+            block_id=block.id,
+            block_title=block.title,
+            block_css_class=block.css_class,
+        )
+
+    chunks: List[Tuple[bool, List[Tuple[str, DocSection]]]] = []
+    current_wrapped: List[Tuple[str, DocSection]] = []
+    for fn_id, sec in fn_outputs:
+        if getattr(sec, "wrap_card", True):
+            current_wrapped.append((fn_id, sec))
         else:
-            title_str = block.title or res_title
-            title_html = f'          <h3 class="content-card-title">{html.escape(title_str)}</h3>\n' if title_str else ""
-            return f"""        <div class="content-card{css_cls}" id="block-{html.escape(block.id)}">
-{title_html}          {raw_html}
-        </div>"""
+            if current_wrapped:
+                chunks.append((True, current_wrapped))
+                current_wrapped = []
+            chunks.append((False, [(fn_id, sec)]))
+    if current_wrapped:
+        chunks.append((True, current_wrapped))
 
-    # Case 2: 2 or more functions combined into a SINGLE riquadro (.content-card)!
-    items: List[str] = []
-    for fn_id, raw_html, res_title in fn_outputs:
-        if 'class="content-card' in raw_html:
-            extracted_title, inner_body = extract_card_content(raw_html)
-            title = extracted_title or res_title or fn_id.replace("_", " ").title()
+    num_wrapped_runs = sum(1 for is_wrapped, _ in chunks if is_wrapped)
+    wrapped_idx = 0
+    rendered_parts: List[str] = []
+
+    for is_wrapped, group in chunks:
+        if not is_wrapped:
+            _, sec = group[0]
+            rendered_parts.append(sec.content.strip())
+            continue
+
+        wrapped_idx += 1
+        if not block.id:
+            eff_id = None
+        elif num_wrapped_runs == 1:
+            eff_id = block.id
         else:
-            inner_body = raw_html
-            title = res_title or fn_id.replace("_", " ").title()
+            eff_id = f"{block.id}-{wrapped_idx}"
 
-        subtitle_html = f'            <h4 class="content-block-subtitle">{html.escape(title)}</h4>\n' if title else ""
-        item_html = f"""          <div class="content-block-section" id="fn-{html.escape(fn_id)}">
-{subtitle_html}            {inner_body}
-          </div>"""
-        items.append(item_html)
+        if len(group) == 1:
+            _, sec = group[0]
+            has_own_title = bool(
+                getattr(sec, "title", None)
+                or getattr(sec, "nav_label", None)
+                or getattr(sec, "title_html", None) is not None
+            )
+            eff_title = None if has_own_title else (block.title if wrapped_idx == 1 else None)
+            rendered_parts.append(
+                render_section_card(
+                    sec,
+                    block_id=eff_id,
+                    block_title=eff_title,
+                    block_css_class=block.css_class,
+                )
+            )
+        else:
+            eff_title = block.title if wrapped_idx == 1 else None
+            rendered_parts.append(
+                _render_multi_section_card(
+                    group,
+                    block_id=eff_id,
+                    block_title=eff_title,
+                    block_css_class=block.css_class,
+                )
+            )
 
-    block_title_html = f'          <h3 class="content-card-title">{html.escape(block.title)}</h3>\n' if block.title else ""
-    return f"""        <div class="content-card{css_cls}" id="block-{html.escape(block.id)}">
-{block_title_html}{chr(10).join(items)}
-        </div>"""
+    return "\n\n".join(part for part in rendered_parts if part)
 
 
 def render_document_tabs(

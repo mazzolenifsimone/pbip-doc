@@ -23,10 +23,11 @@ from pbip_doc.docgen.relationship_diagram import (
     get_table_role_short,
     get_table_role_badge_class,
 )
-from pbip_doc.docgen.html_builders import HtmlIndexBuilder, HtmlTableBuilder
-from pbip_doc.docgen.index_doc import IndexDocBuilder
-from pbip_doc.docgen.table_doc import TableDocBuilder
-from pbip_doc.docgen.engine import MarkdownDocGenerator
+from pbip_doc.docgen.html.index import HtmlIndexBuilder
+from pbip_doc.docgen.html.table import HtmlTableBuilder
+from pbip_doc.docgen.markdown.index import IndexDocBuilder
+from pbip_doc.docgen.markdown.table import TableDocBuilder
+from pbip_doc.docgen.markdown.engine import MarkdownDocGenerator
 from pbip_doc.cli import _load_cli_config
 
 
@@ -739,6 +740,59 @@ class TestRelationshipDiagram(unittest.TestCase):
         self.assertIn("diagrams/utility_relationships.svg", assets)
         self.assertTrue(assets["diagrams/utility_relationships.svg"].strip().startswith("<svg"))
         self.assertIn("Utility_Config", assets["diagrams/utility_relationships.svg"])
+
+    def test_empty_svg_theme_reactivity_and_propagation(self):
+        """Verifies _generate_empty_svg uses theme-aware CSS classes and propagates theme_mode across all scopes."""
+        import re
+
+        empty_model = {
+            "model_name": "EmptyRelModel",
+            "tables": [
+                {"name": "Dim_Orphan", "role": "DIMENSION", "columns": [{"name": "ID", "is_key": True}]},
+            ],
+            "relationships": [],
+        }
+        gen = RelationshipSvgGenerator(empty_model)
+
+        # Direct call compatibility (default theme_mode=None)
+        direct_auto = gen._generate_empty_svg("Empty direct message")
+        self.assertIn('class="model-relationship-diagram empty-diagram-svg "', direct_auto)
+        self.assertNotIn('class="model-relationship-diagram empty-diagram-svg theme-force-dark"', direct_auto)
+        self.assertNotIn('class="model-relationship-diagram empty-diagram-svg theme-force-light"', direct_auto)
+
+        # All 3 callers in generate_diagram() + wrapper methods
+        cases = [
+            ("model", lambda tm: gen.generate_model_svg(theme_mode=tm)),
+            ("1hop", lambda tm: gen.generate_table_svg("Dim_Orphan", theme_mode=tm)),
+            ("star_cluster", lambda tm: gen.generate_diagram(scope="star_cluster", target_table="Missing_Fact", theme_mode=tm)),
+        ]
+        for label, render_fn in cases:
+            svg_auto = render_fn(None)
+            svg_light = render_fn("light")
+            svg_dark = render_fn("dark")
+
+            for svg in (svg_auto, svg_light, svg_dark):
+                self.assertNotIn("<script", svg.lower(), f"{label}: Zero-JS violated")
+                self.assertNotIn('fill="#f8fafc"', svg, f"{label}: hard-coded rect fill")
+                self.assertNotIn('stroke="#e2e8f0"', svg, f"{label}: hard-coded rect stroke")
+                self.assertNotIn('fill="#64748b"', svg, f"{label}: hard-coded text fill")
+                self.assertIn("<style>", svg)
+                self.assertIn('class="empty-diagram-bg"', svg)
+                self.assertIn('class="empty-diagram-text"', svg)
+                self.assertIn("@media (prefers-color-scheme: dark)", svg)
+                self.assertIn('[data-theme="dark"] .empty-diagram-svg', svg)
+                self.assertIn('[data-theme="light"] .empty-diagram-svg', svg)
+                self.assertIn(".theme-force-dark", svg)
+                self.assertIn(".theme-force-light", svg)
+
+                m_media = re.search(r"@media \(prefers-color-scheme: dark\) \{(.*?)\n    \}", svg, re.S)
+                self.assertIsNotNone(m_media)
+                for line in m_media.group(1).splitlines():
+                    self.assertFalse(line.strip().startswith("."), f"Unscoped rule in @media: {line}")
+
+            self.assertIn('class="model-relationship-diagram empty-diagram-svg "', svg_auto)
+            self.assertIn('class="model-relationship-diagram empty-diagram-svg theme-force-light"', svg_light)
+            self.assertIn('class="model-relationship-diagram empty-diagram-svg theme-force-dark"', svg_dark)
 
 
 if __name__ == "__main__":

@@ -10,8 +10,10 @@ from pbip_doc.report_schema import (
     BoundingBox,
     SpatialPosition,
 )
-from pbip_doc.docgen.visual_doc import PageVisualDocBuilder
-from pbip_doc.docgen.html_builders import HtmlVisualBuilder, HtmlTableBuilder, HtmlIndexBuilder
+from pbip_doc.docgen.markdown.visual import PageVisualDocBuilder
+from pbip_doc.docgen.html.visual import HtmlVisualBuilder
+from pbip_doc.docgen.html.table import HtmlTableBuilder
+from pbip_doc.docgen.html.index import HtmlIndexBuilder
 from pbip_doc.docgen.config import DocGenConfig
 from pbip_doc.parser import PBIPParser
 
@@ -180,7 +182,7 @@ class TestYamlFrontmatterEscaping(unittest.TestCase):
                 self.assertNotIn(r"\U", line.replace(r"\\", ""))
 
     def test_table_doc_normalizes_root_sources(self):
-        from pbip_doc.docgen.table_doc import TableDocBuilder
+        from pbip_doc.docgen.markdown.table import TableDocBuilder
         table_data = {
             "name": "Accounts",
             "role": "DIMENSION",
@@ -347,6 +349,61 @@ class TestConditionalVisualTitles(unittest.TestCase):
         self.assertIn("Sales[DynamicTitle]", html)
         self.assertIn('class="badge badge-dim" style="margin-left: 0.5rem;">Conditional Title</span>', html)
         self.assertIn("(Role: Conditional Title)", html)
+
+
+class TestTypeAnnotationResolution(unittest.TestCase):
+    def test_visual_doc_format_metric_link_type_hints(self):
+        import typing
+
+        hints = typing.get_type_hints(PageVisualDocBuilder._format_metric_link)
+        self.assertIs(hints.get("metric"), EvaluatedMetric)
+        self.assertIs(hints.get("return"), str)
+
+    def test_all_pbip_doc_type_hints_resolve(self):
+        import importlib
+        import inspect
+        import pathlib
+        import typing
+        import pbip_doc
+        from pbip_doc.docgen.route_manifest import RouteManifest
+        from pbip_doc.docgen.link_resolver import PublicationScope
+
+        localns = {
+            "RouteManifest": RouteManifest,
+            "PublicationScope": PublicationScope,
+        }
+        pkg_dir = pathlib.Path(pbip_doc.__file__).resolve().parent
+        pkg_parent = pkg_dir.parent
+        errors = []
+
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            rel = py_file.relative_to(pkg_parent)
+            mod_name = ".".join(rel.with_suffix("").parts)
+            if mod_name.endswith(".__init__"):
+                mod_name = mod_name[:-9]
+            mod = importlib.import_module(mod_name)
+            for name, obj in inspect.getmembers(mod):
+                if getattr(obj, "__module__", None) != mod.__name__:
+                    continue
+                if inspect.isfunction(obj):
+                    try:
+                        typing.get_type_hints(obj, localns=localns)
+                    except Exception as exc:
+                        errors.append(f"{mod_name}.{name}: {type(exc).__name__}: {exc}")
+                elif inspect.isclass(obj):
+                    try:
+                        typing.get_type_hints(obj, localns=localns)
+                    except Exception as exc:
+                        errors.append(f"{mod_name}.{name}: {type(exc).__name__}: {exc}")
+                    for mname, mobj in obj.__dict__.items():
+                        fn = mobj.__func__ if isinstance(mobj, (staticmethod, classmethod)) else mobj
+                        if inspect.isfunction(fn):
+                            try:
+                                typing.get_type_hints(fn, localns=localns)
+                            except Exception as exc:
+                                errors.append(f"{mod_name}.{name}.{mname}: {type(exc).__name__}: {exc}")
+
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

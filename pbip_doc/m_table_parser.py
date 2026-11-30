@@ -1,12 +1,34 @@
 """
 Parser and Markdown Renderer for Power Query (M) Inline Tables (#table).
 Extracts column schemas, data types, and row data from #table(...) definitions
-and formats them into clean, valid GitHub Flavored Markdown tables.
-Vanilla Python implementation.
+using the Power Query M AST parser (m_parser.py), and formats them into clean,
+valid GitHub Flavored Markdown tables.
+100% Python Standard Library implementation.
 """
 
-import re
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any
+from .m_parser import (
+    parse_m,
+    MNode,
+    MLetExpr,
+    MSectionDocument,
+    MInvocationExpr,
+    MItemAccessExpr,
+    MFieldAccessExpr,
+    MRecordExpr,
+    MListExpr,
+    MIdentifier,
+    MLiteral,
+    MFunctionExpr,
+    MEachExpr,
+    MIfExpr,
+    MTryExpr,
+    MMetadataExpr,
+    MBinaryExpr,
+    MUnaryExpr,
+    MTypeExpr,
+    MUnresolvedExpr,
+)
 
 
 class MInlineTable:
@@ -92,141 +114,59 @@ class MInlineTable:
 
 def parse_m_inline_table(m_code: str) -> Optional[MInlineTable]:
     """
-    Parses `#table(...)` or `#table{...}` expressions in Power Query M code.
+    Parses `#table(...)` expressions in Power Query M code via AST (`m_parser.py`).
     Returns an MInlineTable object or None if no valid #table definition is found.
     """
     if not m_code or "#table" not in m_code:
         return None
 
-    match = re.search(r'#table\s*([\(\{])', m_code)
-    if not match:
+    try:
+        ast = parse_m(m_code)
+    except Exception:
         return None
 
-    open_paren_idx = match.start(1)
-    open_char = m_code[open_paren_idx]
-    close_char = ')' if open_char == '(' else '}'
-
-    # 1. Balance enclosing parenthesis/brace to extract full #table(...) snippet
-    depth = 0
-    in_str = False
-    end_paren_idx = -1
-    i = open_paren_idx
-
-    while i < len(m_code):
-        ch = m_code[i]
-        if ch == '"':
-            # Handle M escaped quotes ("")
-            if in_str and i + 1 < len(m_code) and m_code[i + 1] == '"':
-                i += 2
-                continue
-            in_str = not in_str
-            i += 1
-            continue
-
-        if not in_str:
-            if ch == open_char:
-                depth += 1
-            elif ch == close_char:
-                depth -= 1
-                if depth == 0:
-                    end_paren_idx = i
-                    break
-        i += 1
-
-    if end_paren_idx == -1:
+    table_node = _find_table_invocation(ast)
+    if table_node is None or not table_node.arguments:
         return None
 
-    raw_snippet = m_code[match.start() : end_paren_idx + 1].strip()
-    inner_body = m_code[open_paren_idx + 1 : end_paren_idx].strip()
+    raw_snippet = _ast_node_to_m_str(table_node)
 
-    # 2. Split inner body into Argument 1 (columns) and Argument 2 (rows) at top-level comma
-    arg1_chars = []
-    arg2_chars = []
-    curr_arg = 1
-    depth = 0
-    in_str = False
-
-    for j, ch in enumerate(inner_body):
-        if ch == '"':
-            if in_str and j + 1 < len(inner_body) and inner_body[j + 1] == '"':
-                pass
-            else:
-                in_str = not in_str
-            if curr_arg == 1:
-                arg1_chars.append(ch)
-            else:
-                arg2_chars.append(ch)
-            continue
-
-        if not in_str:
-            if ch in '([{':
-                depth += 1
-            elif ch in ')]}':
-                depth -= 1
-            elif ch == ',' and depth == 0 and curr_arg == 1:
-                curr_arg = 2
-                continue
-
-        if curr_arg == 1:
-            arg1_chars.append(ch)
-        else:
-            arg2_chars.append(ch)
-
-    arg1_str = "".join(arg1_chars).strip()
-    arg2_str = "".join(arg2_chars).strip()
-
-    # 3. Parse Argument 1: Columns & Types
+    # Argument 1: Columns & Types (either `type table [...]` or `{"Col1", "Col2", ...}`)
+    arg1 = table_node.arguments[0]
     columns: List[str] = []
     column_types: Dict[str, str] = {}
 
-    if re.search(r'type\s+table\b', arg1_str, re.IGNORECASE):
-        bracket_match = re.search(r'\[(.*)\]', arg1_str, re.DOTALL)
-        if bracket_match:
-            bracket_inner = bracket_match.group(1).strip()
-            # Split fields by comma at depth 0
-            col_tokens = _split_by_comma_at_depth_0(bracket_inner)
-            for token in col_tokens:
-                token = token.strip()
-                if not token:
-                    continue
-                if "=" in token:
-                    parts = token.split("=", 1)
-                    raw_cname = parts[0].strip()
-                    c_type = parts[1].strip()
-                else:
-                    raw_cname = token
-                    c_type = ""
-
-                # Unquote name (e.g. #"Column Name" or 'Column Name')
-                c_name = _clean_identifier(raw_cname)
-                columns.append(c_name)
-                if c_type:
-                    column_types[c_name] = c_type
-    else:
-        # Standard list of column names: {"Col1", "Col2", ...}
-        brace_match = re.search(r'\{(.*)\}', arg1_str, re.DOTALL)
-        if brace_match:
-            brace_inner = brace_match.group(1).strip()
-            col_tokens = _split_by_comma_at_depth_0(brace_inner)
-            for token in col_tokens:
-                token = token.strip()
-                if not token:
-                    continue
-                c_name = _clean_identifier(token)
+    if isinstance(arg1, MTypeExpr) and isinstance(arg1.details, MRecordExpr):
+        for raw_cname, val_node in arg1.details.fields:
+            c_name = _clean_identifier(raw_cname)
+            if not c_name:
+                continue
+            columns.append(c_name)
+            if isinstance(val_node, MLiteral) and val_node.literal_type == "null" and val_node.raw == "":
+                c_type = ""
+            else:
+                c_type = _ast_node_to_m_str(val_node).strip()
+            if c_type:
+                column_types[c_name] = c_type
+    elif isinstance(arg1, MListExpr):
+        for item in arg1.items:
+            if isinstance(item, MLiteral) and item.literal_type == "string":
+                c_name = str(item.value)
+            elif isinstance(item, MIdentifier):
+                c_name = item.name
+            else:
+                c_name = _clean_identifier(_ast_node_to_m_str(item))
+            if c_name:
                 columns.append(c_name)
 
-    # 4. Parse Argument 2: Rows
+    # Argument 2: Rows (list of lists: { {r1c1, r1c2}, {r2c1, r2c2} })
     rows: List[List[Any]] = []
-    # Rows is a list of lists: { {r1c1, r1c2}, {r2c1, r2c2} }
-    outer_brace_match = re.search(r'\{(.*)\}', arg2_str, re.DOTALL)
-    if outer_brace_match:
-        outer_rows_body = outer_rows_body = outer_brace_match.group(1).strip()
-        # Find all top-level {...} inside outer_rows_body
-        row_blocks = _extract_bracketed_blocks(outer_rows_body, '{', '}')
-        for r_block in row_blocks:
-            cells = _split_by_comma_at_depth_0(r_block)
-            cleaned_row = [_parse_cell_value(c.strip()) for c in cells]
-            rows.append(cleaned_row)
+    if len(table_node.arguments) > 1:
+        arg2 = table_node.arguments[1]
+        if isinstance(arg2, MListExpr):
+            for row_node in arg2.items:
+                if isinstance(row_node, MListExpr):
+                    rows.append([_ast_cell_value(cell) for cell in row_node.items])
 
     if not columns and not rows:
         return None
@@ -239,115 +179,172 @@ def parse_m_inline_table(m_code: str) -> Optional[MInlineTable]:
     )
 
 
+def _find_table_invocation(node: Optional[MNode]) -> Optional[MInvocationExpr]:
+    """Recursively locates the first `#table(...)` MInvocationExpr in an M AST."""
+    if node is None:
+        return None
+
+    if isinstance(node, MInvocationExpr):
+        if (
+            isinstance(node.function, MLiteral)
+            and node.function.literal_type == "intrinsic"
+            and str(node.function.value).lower() == "#table"
+        ):
+            return node
+        found = _find_table_invocation(node.function)
+        if found:
+            return found
+        for arg in node.arguments:
+            found = _find_table_invocation(arg)
+            if found:
+                return found
+        return None
+
+    if isinstance(node, MLetExpr):
+        for step in node.steps:
+            found = _find_table_invocation(step.value)
+            if found:
+                return found
+        return _find_table_invocation(node.in_expr)
+
+    if isinstance(node, MSectionDocument):
+        for member in node.members:
+            found = _find_table_invocation(member.expression)
+            if found:
+                return found
+        return None
+
+    if isinstance(node, MItemAccessExpr):
+        return _find_table_invocation(node.target) or _find_table_invocation(node.item)
+
+    if isinstance(node, MFieldAccessExpr):
+        return _find_table_invocation(node.target)
+
+    if isinstance(node, MRecordExpr):
+        for _, val in node.fields:
+            found = _find_table_invocation(val)
+            if found:
+                return found
+        return None
+
+    if isinstance(node, MListExpr):
+        for item in node.items:
+            found = _find_table_invocation(item)
+            if found:
+                return found
+        return None
+
+    if isinstance(node, MEachExpr):
+        return _find_table_invocation(node.body)
+
+    if isinstance(node, MFunctionExpr):
+        return _find_table_invocation(node.body)
+
+    if isinstance(node, MIfExpr):
+        return (
+            _find_table_invocation(node.condition)
+            or _find_table_invocation(node.then_branch)
+            or _find_table_invocation(node.else_branch)
+        )
+
+    if isinstance(node, MTryExpr):
+        return _find_table_invocation(node.try_branch) or _find_table_invocation(node.otherwise_branch)
+
+    if isinstance(node, MBinaryExpr):
+        return _find_table_invocation(node.left) or _find_table_invocation(node.right)
+
+    if isinstance(node, MUnaryExpr):
+        return _find_table_invocation(node.operand)
+
+    if isinstance(node, MMetadataExpr):
+        return _find_table_invocation(node.expr) or _find_table_invocation(node.metadata)
+
+    return None
+
+
 def _clean_identifier(name: str) -> str:
-    """Cleans Power Query identifier (e.g. #'Col Name' or 'Col Name' or \"Col Name\")."""
+    """Cleans Power Query identifier (e.g. #\"Col Name\", 'Col Name', or \"Col Name\")."""
     s = name.strip()
     if s.startswith('#"') and s.endswith('"') and len(s) >= 3:
-        return s[2:-1]
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[2:-1].replace('""', '"')
+    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
+        return s[1:-1].replace('""', '"')
+    if s.startswith("'") and s.endswith("'") and len(s) >= 2:
         return s[1:-1]
     return s
 
 
-def _split_by_comma_at_depth_0(text: str) -> List[str]:
-    """Splits string by commas that are not nested within quotes or brackets."""
-    tokens: List[str] = []
-    curr: List[str] = []
-    depth = 0
-    in_str = False
-    i = 0
-
-    while i < len(text):
-        ch = text[i]
-        if ch == '"':
-            if in_str and i + 1 < len(text) and text[i + 1] == '"':
-                curr.append('"')
-                curr.append('"')
-                i += 2
-                continue
-            in_str = not in_str
-            curr.append(ch)
-            i += 1
-            continue
-
-        if not in_str:
-            if ch in '([{':
-                depth += 1
-            elif ch in ')]}':
-                depth -= 1
-            elif ch == ',' and depth == 0:
-                tokens.append("".join(curr).strip())
-                curr = []
-                i += 1
-                continue
-
-        curr.append(ch)
-        i += 1
-
-    if curr:
-        tokens.append("".join(curr).strip())
-
-    return tokens
+def _ast_node_to_m_str(node: Optional[MNode]) -> str:
+    """Renders an M AST node back to clean M source text."""
+    if node is None:
+        return ""
+    if isinstance(node, MLiteral):
+        return str(node.raw if node.raw != "" else node.value)
+    if isinstance(node, MIdentifier):
+        return f'#"{node.name}"' if node.is_quoted else node.name
+    if isinstance(node, MFieldAccessExpr):
+        tgt = f"{_ast_node_to_m_str(node.target)}." if node.target else ""
+        return f"{tgt}[{node.field_name}]"
+    if isinstance(node, MItemAccessExpr):
+        return f"{_ast_node_to_m_str(node.target)}{{{_ast_node_to_m_str(node.item)}}}"
+    if isinstance(node, MRecordExpr):
+        items = [f"{k} = {_ast_node_to_m_str(v)}" for k, v in node.fields]
+        return f"[{', '.join(items)}]"
+    if isinstance(node, MListExpr):
+        items = [_ast_node_to_m_str(x) for x in node.items]
+        return f"{{{', '.join(items)}}}"
+    if isinstance(node, MInvocationExpr):
+        fn_str = _ast_node_to_m_str(node.function)
+        args_str = ", ".join(_ast_node_to_m_str(a) for a in node.arguments)
+        return f"{fn_str}({args_str})"
+    if isinstance(node, MBinaryExpr):
+        return f"{_ast_node_to_m_str(node.left)} {node.operator} {_ast_node_to_m_str(node.right)}"
+    if isinstance(node, MUnaryExpr):
+        return f"{node.operator}{_ast_node_to_m_str(node.operand)}"
+    if isinstance(node, MTypeExpr):
+        prefix = "type " if getattr(node, "has_type_keyword", True) else ""
+        base = f"{prefix}{node.type_name}".strip()
+        if node.details is not None:
+            return f"{base} {_ast_node_to_m_str(node.details)}"
+        return base
+    if isinstance(node, MUnresolvedExpr):
+        return node.raw
+    return str(node)
 
 
-def _extract_bracketed_blocks(text: str, open_c: str = '{', close_c: str = '}') -> List[str]:
-    """Finds all top-level bracketed blocks inside text."""
-    blocks: List[str] = []
-    depth = 0
-    in_str = False
-    start_idx = -1
-    i = 0
-
-    while i < len(text):
-        ch = text[i]
-        if ch == '"':
-            if in_str and i + 1 < len(text) and text[i + 1] == '"':
-                i += 2
-                continue
-            in_str = not in_str
-            i += 1
-            continue
-
-        if not in_str:
-            if ch == open_c:
-                depth += 1
-                if depth == 1:
-                    start_idx = i + 1
-            elif ch == close_c:
-                depth -= 1
-                if depth == 0 and start_idx != -1:
-                    blocks.append(text[start_idx:i].strip())
-                    start_idx = -1
-        i += 1
-
-    return blocks
-
-
-def _parse_cell_value(val: str) -> Any:
-    """Parses M literal values like strings, dates, numbers, booleans, and nulls."""
-    val = val.strip()
-    if not val or val.lower() == "null":
+def _ast_cell_value(node: Optional[MNode]) -> Any:
+    """Extracts a display/table cell value from an M AST expression node."""
+    if node is None:
         return None
-    if val.lower() == "true":
-        return "true"
-    if val.lower() == "false":
-        return "false"
 
-    # String literal
-    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
-        inner = val[1:-1]
-        return inner.replace('""', '"')
+    if isinstance(node, MLiteral):
+        if node.literal_type == "null":
+            return None
+        if node.literal_type == "boolean":
+            return "true" if node.value else "false"
+        if node.literal_type == "string":
+            return node.value
+        if node.literal_type == "number":
+            return node.raw if node.raw != "" else str(node.value)
+        return node.raw if node.raw != "" else str(node.value)
 
-    # Date function: #date(2023, 1, 15) -> 2023-01-15
-    date_m = re.match(r'#date\s*\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*\)', val)
-    if date_m:
-        y, m, d = date_m.groups()
-        return f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+    if isinstance(node, MUnaryExpr) and node.operator in ("-", "+"):
+        if isinstance(node.operand, MLiteral) and node.operand.literal_type == "number":
+            num_raw = node.operand.raw if node.operand.raw != "" else str(node.operand.value)
+            return num_raw if node.operator == "+" else f"-{num_raw}"
 
-    # DateTime function: #datetime(2023, 1, 15, 10, 30, 0)
-    dt_m = re.match(r'#datetime\s*\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*\)', val)
-    if dt_m:
-        y, m, d, hh, mm, ss = dt_m.groups()
-        return f"{int(y):04d}-{int(m):02d}-{int(d):02d} {int(hh):02d}:{int(mm):02d}:{int(ss):02d}"
+    if isinstance(node, MInvocationExpr) and isinstance(node.function, MLiteral):
+        if node.function.literal_type == "intrinsic":
+            fn_low = str(node.function.value).lower()
+            args = node.arguments
+            if fn_low == "#date" and len(args) == 3:
+                if all(isinstance(a, MLiteral) and a.literal_type == "number" and isinstance(a.value, int) for a in args):
+                    y, m, d = (int(a.value) for a in args)
+                    return f"{y:04d}-{m:02d}-{d:02d}"
+            elif fn_low == "#datetime" and len(args) == 6:
+                if all(isinstance(a, MLiteral) and a.literal_type == "number" and isinstance(a.value, (int, float)) for a in args):
+                    y, m, d, hh, mm = (int(a.value) for a in args[:5])
+                    ss = int(args[5].value)
+                    return f"{y:04d}-{m:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
 
-    return val
+    return _ast_node_to_m_str(node)

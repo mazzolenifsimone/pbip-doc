@@ -7,8 +7,7 @@ invocations, item/field accesses, and graceful degradation on syntax anomalies.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Set, Optional, Tuple, Any, Union
-import re
+from typing import List, Dict, Optional, Tuple, Any
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +513,7 @@ class MMetadataExpr(MNode):
 class MTypeExpr(MNode):
     type_name: str
     details: Optional[MNode] = None
+    has_type_keyword: bool = True
 
     def __repr__(self) -> str:
         return f"MTypeExpr({self.type_name})"
@@ -606,7 +606,6 @@ class MParser:
         if self.match(token_type, value):
             return self.advance()
         curr = self.current()
-        expected = f"{token_type}('{value}')" if value else token_type
         # Graceful handling instead of crashing
         return MToken(TOKEN_DELIMITER, "", "", curr.line, curr.col)
 
@@ -754,7 +753,6 @@ class MParser:
             # Fallback if '=' is missing
             pass
 
-        start_tok = self.current()
         value_node = self.parse_expression()
         return MStep(name=step_name, value=value_node)
 
@@ -1044,7 +1042,28 @@ class MParser:
             details = None
             if self.match(TOKEN_DELIMITER, "["):
                 details = self.parse_record_or_field_access()
-            return MTypeExpr(type_name=t_name, details=details)
+            return MTypeExpr(type_name=t_name, details=details, has_type_keyword=True)
+
+        # Nullable Type Expression: nullable text, nullable Int64.Type, nullable type table [...]
+        if (
+            curr.type == TOKEN_IDENTIFIER
+            and str(curr.value).lower() == "nullable"
+            and self.peek().type in (TOKEN_IDENTIFIER, TOKEN_KEYWORD)
+            and self.peek().value not in ("in", "then", "else", "otherwise", "and", "or", "meta", "as", "is")
+        ):
+            self.advance()
+            has_type_kw = False
+            if self.match(TOKEN_KEYWORD, "type"):
+                has_type_kw = True
+                self.advance()
+            type_parts = ["nullable"]
+            while self.match(TOKEN_IDENTIFIER) or (self.match(TOKEN_KEYWORD) and self.current().value in ("table", "record", "list", "any", "text", "number", "date", "datetime", "logical")):
+                type_parts.append(self.advance().value)
+            t_name = " ".join(type_parts)
+            details = None
+            if self.match(TOKEN_DELIMITER, "["):
+                details = self.parse_record_or_field_access()
+            return MTypeExpr(type_name=t_name, details=details, has_type_keyword=has_type_kw)
 
         # Parenthesized Expression: (expr)
         if self.match(TOKEN_DELIMITER, "("):
@@ -1078,7 +1097,7 @@ class MParser:
         Distinguishes between a Record Literal: [A = 1, B = 2]
         and a standalone implicit Field Access: [ColumnName]
         """
-        start_tok = self.consume(TOKEN_DELIMITER, "[")
+        self.consume(TOKEN_DELIMITER, "[")
 
         # Empty record: []
         if self.match(TOKEN_DELIMITER, "]"):

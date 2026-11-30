@@ -6,8 +6,6 @@ Vanilla Python implementation.
 """
 
 import json
-import os
-import re
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any, Union
 
@@ -1196,7 +1194,7 @@ class ReportParser:
                         where = filter_dict.get("Where", [])
                         topn_info = _extract_topn_info(f_item, filter_dict)
                         if topn_info:
-                            direction, count, ob_tbl, ob_meas, cond_str = topn_info
+                            _direction, _count, ob_tbl, ob_meas, cond_str = topn_info
                             op, vals = "TopN", [cond_str]
                             is_locked = bool(f_item.get("isLockedInViewMode", False))
                             visual_active_filters.append(
@@ -1320,17 +1318,14 @@ class ReportParser:
 
             topn_info = _extract_topn_info(f_item, filter_dict)
             if topn_info:
-                direction, count, ob_tbl, ob_meas, cond_str = topn_info
+                _direction, _count, ob_tbl, ob_meas, cond_str = topn_info
                 op, vals = "TopN", [cond_str]
                 order_by_table, order_by_measure = ob_tbl, ob_meas
-                has_active_filter = True
             elif where:
                 op, vals, cond_str = _parse_where_condition(where)
-                has_active_filter = True
                 order_by_table, order_by_measure = None, None
             else:
                 op, vals, cond_str = None, None, "All (No filter applied)"
-                has_active_filter = False
                 order_by_table, order_by_measure = None, None
 
             panel_filters.append(
@@ -1388,7 +1383,7 @@ class ReportParser:
 
             topn_info = _extract_topn_info(f_item, filter_dict)
             if topn_info:
-                direction, count, ob_tbl, ob_meas, cond_str = topn_info
+                _direction, _count, ob_tbl, ob_meas, cond_str = topn_info
                 op, vals = "TopN", [cond_str]
                 order_by_table, order_by_measure = ob_tbl, ob_meas
                 has_active_filter = True
@@ -1460,7 +1455,7 @@ class ReportParser:
 
             topn_info = _extract_topn_info(f_item, filter_dict)
             if topn_info:
-                direction, count, ob_tbl, ob_meas, cond_str = topn_info
+                _direction, _count, ob_tbl, ob_meas, cond_str = topn_info
                 op, vals = "TopN", [cond_str]
                 order_by_table, order_by_measure = ob_tbl, ob_meas
                 f_type_str = "TopN"

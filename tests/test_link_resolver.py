@@ -10,8 +10,8 @@ from pathlib import Path
 
 from pbip_doc.docgen.config import DocGenConfig
 from pbip_doc.docgen.link_resolver import PublicationScope, LinkResolver
-from pbip_doc.docgen.engine import MarkdownDocGenerator
-from pbip_doc.docgen.html_engine import HtmlDocGenerator
+from pbip_doc.docgen.markdown.engine import MarkdownDocGenerator
+from pbip_doc.docgen.html.engine import HtmlDocGenerator
 from pbip_doc.codebase_scanner import CodebaseScanner
 
 
@@ -21,7 +21,7 @@ class TestPublicationScopeAndLinkResolver(unittest.TestCase):
         scope = PublicationScope()
         self.assertTrue(scope.is_model_published("SalesModel"))
         self.assertTrue(scope.is_report_published("SalesReport"))
-        self.assertTrue(scope.is_dataflow_published())
+        self.assertTrue(scope.is_etl_published())
         self.assertTrue(scope.is_table_published("Orders"))
         self.assertTrue(scope.is_measure_published("Orders", "Total Sales"))
         self.assertTrue(scope.is_function_published("MyFunction"))
@@ -35,21 +35,21 @@ class TestPublicationScopeAndLinkResolver(unittest.TestCase):
         self.assertFalse(scope_no_model.is_measure_published("Orders", "Total Sales"))
         self.assertFalse(scope_no_model.is_function_published("MyFunction"))
         self.assertTrue(scope_no_model.is_report_published("SalesReport"))
-        self.assertTrue(scope_no_model.is_dataflow_published())
+        self.assertTrue(scope_no_model.is_etl_published())
 
         scope_no_report = PublicationScope(include_reports=False)
         self.assertFalse(scope_no_report.is_report_published("SalesReport"))
         self.assertFalse(scope_no_report.is_report_page_published("SalesReport", "Executive"))
         self.assertTrue(scope_no_report.is_model_published())
 
-        scope_no_df = PublicationScope(include_dataflow=False)
-        self.assertFalse(scope_no_df.is_dataflow_published())
-        self.assertFalse(scope_no_df.is_expression_published("Staging_Orders"))
-        self.assertTrue(scope_no_df.is_model_published())
+        scope_no_etl = PublicationScope(include_etl=False)
+        self.assertFalse(scope_no_etl.is_etl_published())
+        self.assertFalse(scope_no_etl.is_expression_published("Staging_Orders"))
+        self.assertTrue(scope_no_etl.is_model_published())
 
     def test_link_resolver_html_rendering(self):
         # 1. Full scope: emits HTML <a> tags
-        scope_full = PublicationScope(include_models=True, include_reports=True, include_dataflow=True)
+        scope_full = PublicationScope(include_models=True, include_reports=True, include_etl=True)
         resolver_html = LinkResolver(scope=scope_full, rel_root=".", is_html=True)
 
         tbl_link = resolver_html.link_to_table("Customer")
@@ -64,7 +64,7 @@ class TestPublicationScopeAndLinkResolver(unittest.TestCase):
         self.assertIn('<a href="etl/Staging_Cust.html"', expr_link)
 
         # 2. Scope without models: links degrade to plain text / code tags
-        scope_no_models = PublicationScope(include_models=False, include_reports=True, include_dataflow=True)
+        scope_no_models = PublicationScope(include_models=False, include_reports=True, include_etl=True)
         resolver_no_models = LinkResolver(scope=scope_no_models, rel_root=".", is_html=True)
 
         tbl_nolink = resolver_no_models.link_to_table("Customer")
@@ -81,7 +81,7 @@ class TestPublicationScopeAndLinkResolver(unittest.TestCase):
 
     def test_link_resolver_markdown_rendering(self):
         # 1. Full scope: emits Markdown links
-        scope_full = PublicationScope(include_models=True, include_reports=True, include_dataflow=True)
+        scope_full = PublicationScope(include_models=True, include_reports=True, include_etl=True)
         resolver_md = LinkResolver(scope=scope_full, rel_root=".", is_html=False)
 
         tbl_md = resolver_md.link_to_table("Customer", tag="")
@@ -91,7 +91,7 @@ class TestPublicationScopeAndLinkResolver(unittest.TestCase):
         self.assertEqual(meas_md, "[Customer Count](measures/Customer/Customer_Count.md)")
 
         # 2. Disabled models: degrades to plain text
-        scope_no_models = PublicationScope(include_models=False, include_reports=True, include_dataflow=True)
+        scope_no_models = PublicationScope(include_models=False, include_reports=True, include_etl=True)
         resolver_no_models = LinkResolver(scope=scope_no_models, rel_root=".", is_html=False)
 
         tbl_plain = resolver_no_models.link_to_table("Customer", tag="")
@@ -109,7 +109,7 @@ class TestMacroFamilyPublicationSelectiveGeneration(unittest.TestCase):
         self.scan_result = self.scanner.scan(populate_symbols=True)
 
     def test_markdown_no_model_excludes_model_docs(self):
-        cfg = DocGenConfig(include_models=False, include_dataflow=True)
+        cfg = DocGenConfig(include_models=False, include_etl=True)
         sample_model = next(iter(self.scan_result.models.values())).model_obj
         generator = MarkdownDocGenerator(cfg)
         docs = generator.generate_all_documents(sample_model)
@@ -121,12 +121,12 @@ class TestMacroFamilyPublicationSelectiveGeneration(unittest.TestCase):
         self.assertEqual(len(measure_docs), 0)
         self.assertNotIn(f"{sample_model.model_name}.md", docs)
 
-        # Dataflow docs should still be generated
+        # ETL docs should still be generated
         expr_docs = [p for p in docs if p.startswith("etl/")]
         self.assertGreater(len(expr_docs), 0)
 
-    def test_html_no_dataflow_excludes_expression_docs(self):
-        cfg = DocGenConfig(include_models=True, include_dataflow=False)
+    def test_html_no_etl_excludes_expression_docs(self):
+        cfg = DocGenConfig(include_models=True, include_etl=False)
         sample_model = next(iter(self.scan_result.models.values())).model_obj
         generator = HtmlDocGenerator(cfg)
         docs = generator.generate_all_documents(sample_model)

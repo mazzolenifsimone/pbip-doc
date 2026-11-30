@@ -109,6 +109,49 @@ _sales"""
         formatted = format_dax(raw, name="FutureTest", entity_type="measure")
         self.assertIn("MYCUSTOMFUNC ( SOME_FUTURE_AI_FUNC ( [Amount], 42 ), OTHER_FUNC () )", formatted)
 
+    def test_escaped_table_and_bracket_formatting(self):
+        raw = "sum('Client''s Sales'[Amount]) + sum('Client''s Sales'[Col]]1])"
+        formatted = format_dax(raw, name="Escaped", entity_type="measure")
+        self.assertIn("SUM ( 'Client''s Sales'[Amount] ) + SUM ( 'Client''s Sales'[Col]]1] )", formatted)
+
+    def test_decimal_numbers_braces_semicolons_and_empty_parens(self):
+        raw = "divide(sumx(Sales; [Amount] * 1.25 + .5 + 1e-3), -1) + countrows({}) + blank()"
+        formatted = format_dax(raw, name="Numeric", entity_type="measure")
+        self.assertIn("SUMX ( Sales; [Amount] * 1.25 + .5 + 1e-3 )", formatted)
+        self.assertIn(", -1 )", formatted)
+        self.assertIn("COUNTROWS ( {} )", formatted)
+        self.assertIn("BLANK ()", formatted)
+
+    def test_known_udfs_preserve_original_casing_while_standard_dax_is_uppercased(self):
+        raw = "safedivide(sum(Orders[Profit]), sum(Orders[Sales]), 0) + MyCustomUnregisteredFunc(1)"
+        formatted = format_dax(
+            raw,
+            name="Gross Margin %",
+            entity_type="measure",
+            known_udfs=["SafeDivide"],
+        )
+        self.assertIn("SafeDivide ( SUM ( Orders[Profit] ), SUM ( Orders[Sales] ), 0 )", formatted)
+        self.assertIn("MYCUSTOMUNREGISTEREDFUNC ( 1 )", formatted)
+        self.assertNotIn("SAFEDIVIDE", formatted)
+
+    def test_known_udfs_accepts_set_and_mapping_and_dotted_names(self):
+        raw = "finance.calcVariance(divide([A], [B]), unknownFn())"
+        formatted_set = format_dax(
+            raw,
+            name="Var",
+            entity_type="measure",
+            known_udfs={"Finance.CalcVariance"},
+        )
+        self.assertIn("Finance.CalcVariance ( DIVIDE ( [A], [B] ), UNKNOWNFN () )", formatted_set)
+
+        formatted_map = format_dax(
+            raw,
+            name="Var",
+            entity_type="measure",
+            known_udfs={"finance.calcvariance": "Finance.CalcVariance"},
+        )
+        self.assertEqual(formatted_set, formatted_map)
+
 
 if __name__ == "__main__":
     unittest.main()
