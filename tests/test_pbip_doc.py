@@ -4896,8 +4896,9 @@ class TestIngestionAndPublicationScopeRefinements(unittest.TestCase):
         import ast
         import tokenize
 
-        repo_root = Path(__file__).resolve().parent.parent.parent
-        scan_roots = [repo_root / "pbip-doc-gen", repo_root / "pbip-doc-skill"]
+        pkg_root = Path(__file__).resolve().parent.parent
+        scan_roots = [pkg_root / "pbip_doc", pkg_root / "tests"]
+        scanned_files = 0
         violations = []
 
         for s_root in scan_roots:
@@ -4906,6 +4907,7 @@ class TestIngestionAndPublicationScopeRefinements(unittest.TestCase):
             for py_file in sorted(s_root.rglob("*.py")):
                 if any(part in ("__pycache__", ".venv", "build") for part in py_file.parts):
                     continue
+                scanned_files += 1
                 src_text = py_file.read_text(encoding="utf-8")
                 ast.parse(src_text, filename=str(py_file))
 
@@ -4918,7 +4920,7 @@ class TestIngestionAndPublicationScopeRefinements(unittest.TestCase):
                             quote = tok.string.lstrip("fFrRuUbB")
                             for outer_q, depth, f_line in stack:
                                 if depth > 0 and outer_q[0] in quote:
-                                    rel = py_file.relative_to(repo_root).as_posix()
+                                    rel = py_file.relative_to(pkg_root).as_posix()
                                     violations.append(
                                         f"{rel}:{tok.start[0]} (f-start line {f_line}, outer={outer_q!r}): {tok.string}"
                                     )
@@ -4935,11 +4937,12 @@ class TestIngestionAndPublicationScopeRefinements(unittest.TestCase):
                             elif tok.type in (tokenize.STRING, tokenize.FSTRING_MIDDLE):
                                 for outer_q, depth, f_line in stack:
                                     if depth > 0 and outer_q[0] in tok.string:
-                                        rel = py_file.relative_to(repo_root).as_posix()
+                                        rel = py_file.relative_to(pkg_root).as_posix()
                                         violations.append(
                                             f"{rel}:{tok.start[0]} (f-start line {f_line}, outer={outer_q!r}): {tok.string}"
                                         )
 
+        self.assertGreater(scanned_files, 0, msg="Expected Python files under pbip_doc/ and tests/")
         self.assertEqual(violations, [], msg="PEP 701 nested f-string quotes found:\n" + "\n".join(violations))
 
     def test_arc019_upstream_semantic_model_etl_lineage_and_markdown(self):

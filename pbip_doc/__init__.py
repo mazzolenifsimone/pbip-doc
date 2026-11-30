@@ -3,7 +3,7 @@ pbip-doc
 Automatic documentation generator and semantic dependency resolver for Power BI Project (PBIP) files.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from .model_schema import (
     PBIPSemanticModel,

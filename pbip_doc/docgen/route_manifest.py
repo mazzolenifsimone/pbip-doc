@@ -1,5 +1,5 @@
 """
-Deterministic Route Manifest & Symbol Table for pbip-doc-gen.
+Deterministic Route Manifest & Symbol Table for pbip-doc.
 Pre-computes the exact universe of published documentation routes as a pure function of
 (Knowledge Graph / Model / Report, PublicationScope, DocGenConfig), enabling O(1) link
 resolution with relative forward-slash hops and mathematical Zero-404 guarantees.
