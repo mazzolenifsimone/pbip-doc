@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cleaned up stale `pbip-doc-gen` docstring reference in `pbip_doc/docgen/route_manifest.py`.
 
 ### Added
-- Added `CHANGELOG.md`, `CONTRIBUTING.md`, and GitHub bug report issue template (`.github/ISSUE_TEMPLATE/bug_report.md`).
+- Added `CHANGELOG.md`, `CONTRIBUTING.md`, `AGENTS.md` (for AI coding agents), and structured GitHub bug report YAML Issue Form (`.github/ISSUE_TEMPLATE/bug_report.yml`).
 
 ## [0.3.0] - 2026-11-30
 
