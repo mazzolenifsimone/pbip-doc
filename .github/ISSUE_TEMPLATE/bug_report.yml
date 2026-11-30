@@ -1,0 +1,123 @@
+name: Bug Report
+description: Report a parsing, lineage, CLI, or docgen bug with full diagnostic context
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **pbip-doc**! To help maintainers reproduce and diagnose the issue quickly, run the diagnostic command below in your environment and paste the output into **Diagnostic Output**:
+
+        ```bash
+        python -c "import sys, platform, pbip_doc; print('pbip-doc:', pbip_doc.__version__, '| OS:', platform.platform(), '| Python:', sys.version.split()[0])"
+        ```
+
+        > **Confidentiality notice:** Never include proprietary table/column names, server URLs, workspace IDs, or credentials. Always anonymize snippets and logs before submitting.
+
+  - type: input
+    id: diagnostic-output
+    attributes:
+      label: Diagnostic Output
+      description: Paste the output of the diagnostic command above (or `pbip-doc --version` + `python --version`).
+      placeholder: "pbip-doc: 0.3.1 | OS: Windows-11-10.0.22631-SP0 | Python: 3.12.4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: affected-area
+    attributes:
+      label: Affected Area
+      description: Select the primary subsystem impacted by this bug.
+      options:
+        - TMDL (definition/)
+        - TMSL (model.bim)
+        - Power Query (M) / Lineage
+        - DAX / Measures / UDFs
+        - PBIR / Report Parsing
+        - HTML Portal / SVG Diagrams
+        - Markdown / RAG Frontmatter
+        - Workspace Discovery / Cross-Model
+        - CLI / Config
+    validations:
+      required: true
+
+  - type: dropdown
+    id: operating-system
+    attributes:
+      label: Operating System
+      description: Select the operating system where the bug occurred.
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened vs. Expected behavior
+      description: Provide a clear and concise description of what happened compared to what you expected.
+      placeholder: |
+        Actual behavior: ...
+        Expected behavior: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: cli-command
+    attributes:
+      label: Exact CLI Command / Python Call Executed
+      description: Paste the exact CLI command (including flags such as `--format`, `--theme`, `--html-extension`, `--set`) or Python call that triggered the bug.
+      placeholder: |
+        pbip-doc docgen path/to/project -o ./docs -f both --theme auto
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: config-overrides
+    attributes:
+      label: pbip_doc.config.json / Layout Overrides
+      description: If used, paste the anonymized `pbip_doc.config.json` or layout override JSON.
+      placeholder: |
+        {
+          "format": "both",
+          "theme": "auto"
+        }
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction-snippet
+    attributes:
+      label: Minimal Anonymized Reproduction Snippet
+      description: Paste the minimal TMDL, `model.bim`, M query, DAX expression, or PBIR `report.json` snippet needed to reproduce the bug. Remember to remove confidential names, server URLs, and credentials.
+      placeholder: |
+        table Sales
+            measure 'Total Amount' = SUM(Sales[Amount])
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Full Traceback / Terminal Output
+      description: If available, re-run with `-v` and paste the complete terminal output or Python traceback.
+      placeholder: |
+        Traceback (most recent call last):
+          ...
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: anonymization-confirm
+    attributes:
+      label: Anonymization Confirmation
+      description: Please confirm that no sensitive or proprietary details remain in your report.
+      options:
+        - label: I confirm that I have removed all confidential names, server URLs, and credentials from the snippet and logs.
+          required: true
